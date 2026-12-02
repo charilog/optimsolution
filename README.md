@@ -2,6 +2,9 @@
   <img src="./docs/Software.png" alt="Optimsolution logo">
 </p>
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24761027.svg)](https://doi.org/10.5281/zenodo.24761027)
+
+
 Optimsolution (version 57) is a C++ program for solving optimization problems and for comparing optimization methods. You choose a method and a problem, press run, and get the best solution found, together with convergence plots, statistics and rankings. It works on Windows and Linux, and it can be used in two ways:
 
 - **GUI** (Qt): point-and-click, with live plots and result tables.
