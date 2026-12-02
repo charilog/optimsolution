@@ -2,7 +2,7 @@
   <img src="./docs/Software.png" alt="Optimsolution logo">
 </p>
 
-Optimsolution (version 56+) is a C++ program for solving optimization problems and for comparing optimization methods. You choose a method and a problem, press run, and get the best solution found, together with convergence plots, statistics and rankings. It works on Windows and Linux, and it can be used in two ways:
+Optimsolution (version 57) is a C++ program for solving optimization problems and for comparing optimization methods. You choose a method and a problem, press run, and get the best solution found, together with convergence plots, statistics and rankings. It works on Windows and Linux, and it can be used in two ways:
 
 - **GUI** (Qt): point-and-click, with live plots and result tables.
 - **Command line (CLI)**: the same features for scripts, servers and clusters.
@@ -11,7 +11,7 @@ Both use the same optimization code and the same settings file (`optimsolution.c
 
 **What you can do with it**
 
-- **Run many methods on many problems.** It includes differential evolution, particle swarm, evolution strategies, nature-inspired algorithms, local search methods (gradient descent, BFGS, Adam, Nelder-Mead, ...) and multi-objective methods, and it has classical benchmarks, CEC 2017 / CEC 2022 functions and real-world engineering problems.
+- **Run many methods on many problems.** It includes differential evolution, particle swarm, evolution strategies, nature-inspired algorithms, local search methods (gradient descent, BFGS, Adam, Nelder-Mead, ...) and multi-objective methods, and it has classical benchmarks, CEC 2013 LSGO / CEC 2017 / CEC 2022 functions and real-world engineering problems.
 - **Compare methods fairly.** Fix the budget (number of function evaluations), repeat each run many times with fixed seeds, and get best / mean / standard deviation, success rate and timing. Batch runs produce ranking tables, Wilcoxon and Friedman tests and the U-score report (exported to Excel).
 - **Test how sensitive a method is** to its own parameters, or how a problem changes when its dimension or bounds change.
 - **Control how a run behaves**: choose the stopping rule, the way the starting points are generated, and whether a local search is used inside the run or at its end.
@@ -19,6 +19,8 @@ Both use the same optimization code and the same settings file (`optimsolution.c
 - **Switch methods during one run** (portfolio mode), so that a different method continues from the best point found so far.
 - **Study problems with machine learning**: extract landscape features (ELA), train a model that picks a good method for a given problem, and analyze the loss landscape of neural networks and their generalization gap.
 - **Measure algorithm complexity** with the CEC 2017 procedure.
+- **Audit benchmark integrity**: detect centre bias, structural bias, budget violations and reproducibility problems.
+- **Test the novelty of a method**: check empirically whether it behaves differently from established methods.
 - **Save time**: independent runs can use all CPU cores (OpenMP) with exactly the same results as a serial run.
 - **Add your own methods and problems** with the built-in Code Wizard.
 
@@ -26,9 +28,9 @@ Both use the same optimization code and the same settings file (`optimsolution.c
 
 ## Highlights
 
-- **94 single-objective methods** (87 global optimizers + 7 local solvers) and **3 multi-objective methods**, all behind one common `Optimizer` interface.
-- **158 problems**: classical benchmarks, niching/multimodal suites, GKLS classes, **CEC 2017** (29 functions, D = 10/30/50), **CEC 2022**, mechanical-design problems, and many real-world applications (space trajectories, power systems, antennas, process engineering, ...).
-- **Eight GUI run modes**: single run, batch, two kinds of sensitivity analysis, multi-objective (Pareto), meta-dataset pipeline (ELA + ML), neural-network loss-landscape analysis, and mid-run algorithm switching (portfolio).
+- **98 single-objective methods** (88 global optimizers + 10 local solvers) and **3 multi-objective methods**, all behind one common `Optimizer` interface.
+- **173 problems**: classical benchmarks, niching/multimodal suites, GKLS classes, **CEC 2017** (29 functions, D = 10/30/50), **CEC 2022**, **CEC 2013 LSGO** (15 large-scale functions), mechanical-design problems, and many real-world applications (space trajectories, power systems, antennas, process engineering, ...).
+- **Ten GUI run modes**: single run, batch, two kinds of sensitivity analysis, multi-objective (Pareto), meta-dataset pipeline (ELA + ML), neural-network loss-landscape analysis, mid-run algorithm switching (portfolio), benchmark integrity audit, and novelty / equivalence testing of methods.
 - **Rigorous statistics**: rankings, pairwise Wilcoxon, Friedman, and the **U-score** (trial-based dominance, Price et al. 2023) report exported to Excel.
 - **Reproducible and fast**: shared `optimsolution.cfg`, per-run seeds (`seed_base + run_index`), OpenMP-parallel independent runs with results identical to serial execution.
 - **Headless-friendly**: every mode has a CLI entry point for servers and clusters.
@@ -63,7 +65,7 @@ or
 optimsolution <method> <problem> <dimension>
 ```
 
-### Methods (94 single-objective + 3 multi-objective)
+### Methods (98 single-objective + 3 multi-objective)
 
 #### Differential evolution and variants
 
@@ -71,15 +73,9 @@ optimsolution <method> <problem> <dimension>
 |---|---|
 | `arq` | ARQ: Adaptive RTR with Quarantine |
 | `arq2` | ARQ2: ARQ/IDE roulette with Quarantine + ARQ-only micro-restart + jSO-style K |
-| `arq3` | ARQ3: Extended ARQ variant |
 | `atde` | ATDE: Age-Turnover Differential Evolution |
-| `awjso` | Adaptive-Weight jSO |
-| `bjso` | Band-guided jSO |
-| `bwjso` | Best-Worst corrected jSO |
 | `de` | Differential Evolution |
 | `ea4eig` | Evolutionary Algorithms with Eigen crossover |
-| `hades` | HADES: Hybrid Adaptive Differential Evolution Strategy |
-| `ide` | iDE: improved Differential Evolution (L-SRTDE core) |
 | `jde` | Self-adaptive Differential Evolution |
 | `jso` | Hybrid Differential Evolution JSO |
 | `lsrtde` | L-SRTDE: Linear population size reduction Success-RaTe-based adaptive DE (IEEE CEC 2024 winner) |
@@ -90,12 +86,10 @@ optimsolution <method> <problem> <dimension>
 | `rde` | RDE: Reconstructed Differential Evolution |
 | `rdex` | RDEx-SOP: Exploitation-Biased Reconstructed Differential Evolution (IEEE CEC 2025 SOP winner) |
 | `sade` | Self-adaptive Differential Evolution (SaDE) |
-| `sfcde` | Success-Failure Competitive Differential Evolution |
-| `sparq` | SPARQ Optimizer (built on the production `arq3`) |
+| `sparq` | SPARQ: NLPSR + SHADE memory + LSHADE-RSP + jSO + eigen crossover, with strategy bandit and quarantine |
 | `tridentde` | TRIDENT Differential Evolution |
 | `ude` | Unified Differential Evolution |
 | `ude3` | Enhanced Unified Differential Evolution Algorithm 3 |
-| `ujso` | Updated jSO |
 
 #### Particle swarm family
 
@@ -133,6 +127,16 @@ optimsolution <method> <problem> <dimension>
 | `rembo` | Random EMbedding Bayesian Optimization |
 | `turbo` | TuRBO: Trust Region Bayesian Optimization (TuRBO-1) |
 
+#### Large-scale global optimization (LSGO)
+
+| Short name | Full name |
+|---|---|
+| `ccrdg3` | CC-RDG3 / CBCC-RDG3: cooperative co-evolution with RDG3 decomposition and CMA-ES |
+| `mlshadespa` | MLSHADE-SPA: memetic LSHADE-SPA framework |
+| `mos` | MOS-CEC2013: Multiple Offspring Sampling hybrid |
+| `mts` | MTS: Multiple Trajectory Search |
+| `shadeils` | SHADE-ILS: SHADE with Iterative Local Search |
+
 #### Other population-based, swarm, evolutionary, and hybrid optimizers
 
 | Short name | Full name |
@@ -143,11 +147,13 @@ optimsolution <method> <problem> <dimension>
 | `alo` | Ant Lion Optimizer |
 | `ba` | Bat Algorithm |
 | `bho` | BioHealing Optimization |
+| `cpo` | Crested Porcupine Optimizer |
 | `cs` | Cuckoo Search |
 | `egco` | Eel and Grouper Optimizer |
 | `emscso` | Enhanced Modified Sand Cat Swarm Optimization |
 | `eo` | Equilibrium Optimizer |
 | `fa` | Firefly Algorithm |
+| `flood` | Flood Algorithm (FLA) |
 | `ga` | Genetic Algorithm |
 | `gahs` | Genetic Algorithm with Harmony Search |
 | `gao` | Giant Armadillo Optimizer |
@@ -172,10 +178,12 @@ optimsolution <method> <problem> <dimension>
 | `sca` | Sine Cosine Algorithm |
 | `sioa` | Sporulation-Inspired Optimization Algorithm |
 | `sma` | Slime Mould Algorithm |
-| `so` | Snake Optimizer |
+| `snake` | Snake Optimizer |
+| `so` | Spiral Optimization |
 | `tlbo` | Teaching-Learning-Based Optimization |
 | `wca` | Water Cycle Algorithm |
 | `woa` | Whale Optimization Algorithm |
+| `wso` | White Shark Optimizer |
 
 #### Local search methods
 
@@ -184,12 +192,15 @@ Usable as stand-alone methods, as the in-run local search (`local_method`), or a
 | Short name | Full name |
 |---|---|
 | `bfgs` | Broyden-Fletcher-Goldfarb-Shanno |
-| `cg` | Conjugate Gradient |
-| `ncg` | Nonlinear Conjugate Gradient |
+| `cg` | Nonlinear Conjugate Gradient |
+| `ncg` | Truncated Newton / Newton-CG |
 | `gd` | Gradient Descent |
 | `lbfgs` | Limited-memory Broyden-Fletcher-Goldfarb-Shanno |
 | `nm` | Nelder-Mead Simplex |
 | `adam` | Adam (optional AMSGrad, learning-rate decay, patience-based stop) |
+| `lbfgsb` | L-BFGS-B 3.0, derivative-free via finite differences |
+| `mtsls1` | MTS-LS1 (Tseng & Chen) |
+| `sw` | Solis-Wets |
 
 #### Multi-objective methods (used only in the Multi-objective optimization run mode)
 | Short name | Full name |
@@ -198,7 +209,7 @@ Usable as stand-alone methods, as the in-run local search (`local_method`), or a
 | `moead` | MOEA/D-DE (decomposition-based, Tchebycheff scalarization) |
 | `mopso` | Multi-Objective Particle Swarm Optimization |
 
-### Problems (158)
+### Problems (173)
 
 #### Classical and synthetic benchmarks
 
@@ -237,10 +248,10 @@ Usable as stand-alone methods, as the in-run local search (`local_method`), or a
 
 #### CEC 2022 representative functions
 
-`cec2022_zakharov`, `cec2022_rosenbrock`, `cec2022_schafferf7`,
-`cec2022_noncontinuous_rastrigin`, `cec2022_levy`, `cec2022_hybrid2`, `cec2022_hybrid6`,
-`cec2022_hybrid10`, `cec2022_composition1`, `cec2022_composition2`, `cec2022_composition6`,
-`cec2022_composition7`
+`cec2022zakharov`, `cec2022rosenbrock`, `cec2022schafferf7`,
+`cec2022noncontinuousrastrigin`, `cec2022levy`, `cec2022hybrid2`, `cec2022hybrid6`,
+`cec2022hybrid10`, `cec2022composition1`, `cec2022composition2`, `cec2022composition6`,
+`cec2022composition7`
 
 #### CEC 2017 functions (29 of 29 usable functions -- F2 was officially deleted by the benchmark's own authors)
 
@@ -256,10 +267,18 @@ supports **D = 10, 30, 50** (see the source comments in `src/problems/cec2017_f6
 `cec2017_f8.h`, `cec2017_f14.h`, and `cec2017_f20.h` for the reference-code quirks that are
 deliberately reproduced rather than "fixed").
 
+#### CEC 2013 Large-Scale Global Optimization (LSGO) functions
+
+`cec2013lsgof1`, `cec2013lsgof2`, `cec2013lsgof3`, `cec2013lsgof4`, `cec2013lsgof5`,
+`cec2013lsgof6`, `cec2013lsgof7`, `cec2013lsgof8`, `cec2013lsgof9`, `cec2013lsgof10`,
+`cec2013lsgof11`, `cec2013lsgof12`, `cec2013lsgof13`, `cec2013lsgof14`, `cec2013lsgof15`
+
+Large-scale benchmark with **D = 1000** (F13 and F14, the overlapping functions, use D = 905).
+
 #### Multi-objective benchmarks (used only in the Multi-objective optimization run mode)
 
 `zdt1`, `zdt2`, `zdt3`, `zdt4`
-*(see also `portfoliomv` above, under Real-world and application-driven problems -- it is
+*(see also `portfoliomv` and `interceptorguidance` above, under Real-world and application-driven problems -- they are
 multi-objective too)*
 
 #### Machine-learning problem (used by the neural-network landscape mode)
@@ -425,7 +444,7 @@ Every combination is run `runs` times and summarized to a CSV. See [`docs/sensit
 
 ## 5) GUI overview
 
-The GUI and CLI share the same optimization core. The GUI adds eight run modes, convergence plotting, batch analysis, sensitivity studies, and a code wizard for extending the framework without leaving the application.
+The GUI and CLI share the same optimization core. The GUI adds ten run modes, convergence plotting, batch analysis, sensitivity studies, and a code wizard for extending the framework without leaving the application.
 
 ![optimsolution GUI](./docs/run1.png)
 ![optimsolution GUI](./docs/run2.png)
@@ -443,6 +462,8 @@ The GUI and CLI share the same optimization core. The GUI adds eight run modes, 
 | **Meta-dataset pipeline (batch + ELA + ML)** | A guided multi-stage workflow: batch ranking → landscape sampling → ELA feature extraction → training of an algorithm-selection meta-learner (see [§9](#9-python-helper-scripts-ela--meta-learning)). |
 | **Neural-network landscape / generalization gap** | Trains networks on the bundled datasets with any optimizer, samples the loss landscape around the found minimum, and relates sharpness to the generalization gap (train / sample / bootstrap CI stages). |
 | **Portfolio / dynamic algorithm switching** | Splits the evaluation budget into segments and switches between candidate methods mid-run, warm-starting each segment near the incumbent (see [§7](#7-cli-reference-and-run-modes)). |
+| **Integrity audit** | Checks methods for properties that can distort a benchmark comparison: centre bias, structural bias, budget accounting, evaluations outside the bounds, reproducibility and consistency of the reported result, plus a behavioural fingerprint (see [§7](#7-cli-reference-and-run-modes)). |
+| **Novelty / equivalence of methods** | Compares candidate methods with reference methods through behavioural fingerprints of their runs and reports whether each one is distinct, equivalent or inconclusive (see [§7](#7-cli-reference-and-run-modes)). |
 
 The single-objective modes (single, batch and both sensitivity modes) can run their independent repetitions in parallel via OpenMP (see [§4](#4-settings-optimsolutioncfg)), with results that are numerically identical to a fully serial run.
 
@@ -494,6 +515,8 @@ optimsolution --rank <batch_master.csv> [output_prefix] [metric_column]
 optimsolution --nnlandscape --dataset <path.train> --out-prefix <prefix> --out-summary <summary.csv> [options]
 optimsolution --portfolio --problem <name> [--dim D] --methods m1,m2,m3 --out-prefix <prefix> [options]
 optimsolution --complexity --methods m1,m2,m3 [--dims 10,30,50] [--problem cec2017f18] [--evals 200000] [--runs 5] [--out complexity.csv]
+optimsolution --audit --methods m1,m2,... | --all-methods [options]
+optimsolution --novelty --methods m1,m2,... [--references rs,de,pso,ga,cmaes,sa] [options]
 ```
 
 Run any mode with `-h` / `--help` for its full option list.
@@ -541,6 +564,34 @@ Useful options: `--segment-evals`, `--total-evals`, `--probe-evals`, `--runs`, `
 
 ### Neural-network landscape (`--nnlandscape`)
 Trains a feed-forward network with any registered optimizer (gradient-based or population-based), then samples the training-loss landscape locally around the found minimum at several radii. Writes pflacco-ready landscape CSVs and a summary row with the **generalization gap** (validation − training loss) and perturbation-sharpness statistics. Options include `--hidden`, `--activation`, `--optimizer`, `--iterations`, `--population`, `--wbound`, `--seed`, `--radii`, `--local-samples`, `--label`.
+
+### Integrity audit (`--audit`)
+Runs automatic checks on each method, **as configured** in `optimsolution.cfg`:
+
+| Check | What it tests |
+|---|---|
+| `center` | Centre bias: performance on centred functions against randomly shifted versions. |
+| `sbias` | Structural bias: uniformity of the final points on a random objective. |
+| `budget` | Every objective evaluation is counted and compared with the budget and the reported count. |
+| `bounds` | Evaluations outside the search box. |
+| `repro` | Same seed twice, and 1 thread against N threads, must give identical results. |
+| `consistency` | The reported best value must match the returned point and the progress output. |
+| `behaviour` | Behavioural fingerprint, distance matrix and clustering of the methods. |
+
+```bash
+optimsolution --audit --methods pso,de,gwo --checks all --runs 10 --dim 10
+```
+
+Defaults come from the `[audit]` section of `optimsolution.cfg`. The `--with-variants` option also audits the ablation variants in `src/methods/ablation/` (CMake option `OPTIMSOLUTION_ABLATION_VARIANTS`, ON by default).
+
+### Novelty / equivalence (`--novelty`)
+Answers empirically whether a method is a new search procedure or behaves like an established one. Each candidate is compared with the reference methods (`rs` is the built-in uniform random search) using a k-NN two-sample test on behavioural fingerprints, and performance is compared with the Brunner-Munzel test and TOST. Verdicts: `duplicate`, `behaviour-equivalent`, `distinct` or `inconclusive`.
+
+```bash
+optimsolution --novelty --methods gwo,woa,eo --references rs,de,pso,ga,cmaes,sa --runs 30
+```
+
+Defaults come from the `[novelty]` section of `optimsolution.cfg`. Method, validation, output files and limitations are described in [`docs/novelty_mode.md`](./docs/novelty_mode.md). Self-tests can be built with `-DOPTIMSOLUTION_BUILD_TESTS=ON`.
 
 ---
 
