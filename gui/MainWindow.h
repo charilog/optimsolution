@@ -163,6 +163,33 @@ private:
     QLabel* portfolioFriedmanLbl = nullptr;
     QLabel* portfolioStatsHintLbl = nullptr;
     bool portfolioLoaded = false;
+
+    // Integrity audit (run mode 8, "--audit") results: one table per
+    // "<prefix>_<name>.csv" the CLI writes, filled by tryLoadAuditForTab().
+    bool isAuditRun = false;
+    QString auditOutPrefix;
+    QLabel* auditInfoLbl = nullptr;
+    QTableWidget* auditSummaryTable = nullptr;
+    QTableWidget* auditCenterTable = nullptr;
+    QTableWidget* auditStructuralTable = nullptr;
+    QTableWidget* auditIntegrityTable = nullptr;
+    QTableWidget* auditBehaviourTable = nullptr;
+    QTableWidget* auditClustersTable = nullptr;
+    bool auditLoaded = false;
+
+    // Novelty / equivalence (run mode 9, "--novelty") results: one table per
+    // "<prefix>_<name>.csv" the CLI writes, filled by tryLoadNoveltyForTab().
+    bool isNoveltyRun = false;
+    QString noveltyOutPrefix;
+    QLabel* noveltyInfoLbl = nullptr;
+    QTableWidget* noveltyReportTable = nullptr;
+    QTableWidget* noveltyPairsTable = nullptr;
+    QTableWidget* noveltyProfileTable = nullptr;
+    QTableWidget* noveltyDistanceTable = nullptr;
+    QTableWidget* noveltySeparationTable = nullptr;
+    QTableWidget* noveltyClustersTable = nullptr;
+    QTableWidget* noveltyClassesTable = nullptr;
+    bool noveltyLoaded = false;
   };
 
   // Region focus inside a run-mode tab (Selection / Output). The Settings
@@ -171,13 +198,13 @@ private:
   enum class FocusArea : int { None = 0, Selection = 1, Output = 3 };
 
   // Top-level tab layout of the main window: one tab per run mode (indices
-  // 0..7 map 1:1 onto runModeBox_'s item data, i.e. onto the 8 run modes),
+  // 0..9 map 1:1 onto runModeBox_'s item data, i.e. onto the 10 run modes),
   // followed by the Code Wizard and Settings tabs.
   enum MainTabIndex : int {
-    kModeTabCount   = 8,
-    kCodeWizardTab  = 8,
-    kSettingsTab    = 9,
-    kHelpTab        = 10
+    kModeTabCount   = 10,
+    kCodeWizardTab  = 10,
+    kSettingsTab    = 11,
+    kHelpTab        = 12
   };
 
 private slots:
@@ -352,6 +379,12 @@ private:
   bool guardedStart(int mode, const std::function<void()>& starter);
   QStringList runOutputFolders() const;          // existing optimsolution_gui_run folders of this session
   int  countFilesIn(const QStringList& folders) const;
+  // Mode marker of an output folder (see guardedStart()): which run mode wrote
+  // the files in it, so that the guard also works for files of an earlier
+  // GUI session. -1 = no (valid) marker.
+  int  readModeMarker(const QString& folder) const;
+  void writeModeMarker(int mode) const;
+  int  lastStartedMode_ = -1;                   // mode of the last experiment started through guardedStart()
   int  currentModeIndex() const;                // runModeBox_ item data (0 if unavailable)
   void loadFactoryLists();
   void loadSettings();
@@ -404,6 +437,14 @@ private:
   const OutputRunTab* activeOutputTab() const;
   void tryLoadConvergenceForTab(int index);
   void tryLoadPortfolioForTab(int index);
+  void tryLoadAuditForTab(int index);
+  void loadAuditSettingsFromCfg();
+  void saveAuditSettingsToCfg();
+  void populateAuditCenterList();
+  void tryLoadNoveltyForTab(int index);
+  void loadNoveltySettingsFromCfg();
+  void saveNoveltySettingsToCfg();
+  void populateNoveltyReferenceList();
   void rebuildPortfolioPlotsForTab(int index);  void updateConvergencePlotForTab(int index);
   QString buildBatchReportHtml(bool includeConvergence) const;
   QString buildSensitivityReportHtml(int tabIndex) const;
@@ -723,6 +764,48 @@ private:
   QPushButton* runBtn_ = nullptr;
     QComboBox*  runModeBox_ = nullptr;
     QGroupBox*  moPanel_ = nullptr;
+    // Integrity audit (run mode 8) settings, shown below the Methods list.
+    QGroupBox*  auditPanel_ = nullptr;
+    QCheckBox*  auditCheckBoxes_[7] = {};   // center, sbias, budget, bounds, repro, consistency, behaviour
+    QSpinBox*   auditRunsSpin_ = nullptr;
+    QSpinBox*   auditDimSpin_ = nullptr;
+    QDoubleSpinBox* auditShiftSpin_ = nullptr;   // centre-bias shift (fraction of the half-range; 0 = null control)
+    QSpinBox*   auditEvalsPerDimSpin_ = nullptr;
+    QSpinBox*   auditSbRunsSpin_ = nullptr;
+    QSpinBox*   auditSbDimSpin_ = nullptr;
+    QSpinBox*   auditSbEvalsSpin_ = nullptr;
+    QSpinBox*   auditBehaviourRunsSpin_ = nullptr;
+    QSpinBox*   auditThreadsSpin_ = nullptr;
+    QCheckBox*  auditGlobalBudgetChk_ = nullptr;   // budget = [global] max_evals instead of evals/dim
+    QLabel*     auditSeedLbl_ = nullptr;           // shows [global] seed_base (read-only)
+    QCheckBox*  auditVariantsChk_ = nullptr;       // also audit the ablation variants (<m>_ti)
+    QCheckBox*  auditDecompChk_ = nullptr;         // centre-bias decomposition (origin vs box centre)
+    // Centre-bias problems: a list beside Methods / Problems, shown only in
+    // the audit mode, holding only problems whose optimum is the box centre.
+    QGroupBox*   auditCenterBox_ = nullptr;
+    QListWidget* auditCenterList_ = nullptr;
+    QStringList  auditCenterEligible_;     // computed once (see populateAuditCenterList())
+    // Novelty / equivalence (run mode 9) settings, shown below the Methods
+    // list; its Reference methods list sits beside Methods / Problems.
+    QGroupBox*   noveltyPanel_ = nullptr;
+    QGroupBox*   noveltyRefBox_ = nullptr;
+    QListWidget* noveltyRefList_ = nullptr;
+    QSpinBox*    noveltyRunsSpin_ = nullptr;
+    QSpinBox*    noveltyEvalsPerDimSpin_ = nullptr;
+    QCheckBox*   noveltyGlobalBudgetChk_ = nullptr;   // budget = [global] max_evals instead of evals/dim
+    QSpinBox*    noveltyPopulationSpin_ = nullptr;    // 0 = every method as configured
+    QSpinBox*    noveltyKSpin_ = nullptr;
+    QSpinBox*    noveltyPermSpin_ = nullptr;
+    QSpinBox*    noveltyBootSpin_ = nullptr;
+    QDoubleSpinBox* noveltyAlphaSpin_ = nullptr;
+    QDoubleSpinBox* noveltySepMarginSpin_ = nullptr;
+    QDoubleSpinBox* noveltyPerfMarginSpin_ = nullptr;
+    QCheckBox*   noveltyFeatureChks_[8] = {};         // diversity ... move_dim, step (same order as the CLI)
+    QCheckBox*   noveltyNullControlChk_ = nullptr;
+    QCheckBox*   noveltyAllPairsChk_ = nullptr;
+    QCheckBox*   noveltyVariantsChk_ = nullptr;   // list the ablation variants (<m>_ti) as candidates / references
+    QSpinBox*    noveltyThreadsSpin_ = nullptr;       // 0 = all cores
+    QLabel*      noveltySeedLbl_ = nullptr;           // shows [global] seed_base (read-only)
     QComboBox*  moProblemBox_ = nullptr;
     QComboBox*  moMethodBox_ = nullptr;
     QSpinBox*   moDimSpin_ = nullptr;
@@ -1026,6 +1109,14 @@ private:
     // Progress tracking: poll convergence CSV for real-time run number.
     int       currentRunNumber_      = 1;
     int       singleRunsPerJob_      = 1;
+    // Integrity audit (mode 8): progress is "method k of N" from the CLI's
+    // "[audit] (k/N) <method> ... done" lines, not runs of a convergence CSV.
+    // The novelty mode (9) prints the same lines with "[novelty]" and uses
+    // the same four counters (reset at the start of every process).
+    int       auditMethodsDone_      = 0;
+    int       auditMethodsTotal_     = 0;
+    QString   auditCurrentMethod_;
+    QString   auditTextCarry_;
     QTimer*   progressPollTimer_     = nullptr;
     QString   progressPollDir_;
     QDateTime progressPollStartTime_;

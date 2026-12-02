@@ -57,7 +57,7 @@ std::vector<Vec> Initializer::samplePopulation(const Problem& prob, std::mt19937
         sample_lhs(prob, rng, NP, X);
 
     } else if (t == "halton") {
-        sample_halton(prob, NP, X);
+        sample_halton(prob, rng, NP, X);
 
     } else if (t == "oppositional") {
         sample_oppositional(prob, rng, NP, X);
@@ -97,12 +97,9 @@ void Initializer::sample_normal(const Problem& prob, std::mt19937_64& rng, int N
     for(int i=0;i<NP;++i){
         Vec v(D,0.0);
         for(int j=0;j<D;++j){
-            double z = mu + sigma * box_muller(rng);
-            
-            double m = 0.5*(L[j]+U[j]);
-            double s = 0.25*(U[j]-L[j]); 
-            double x = m + s * z;
-            v[j] = clamp(x, L[j], U[j]);
+            const double m = 0.5*(L[j]+U[j]);
+            const double s = 0.25*(U[j]-L[j]);
+            v[j] = truncated([&]{ return m + s * (mu + sigma * box_muller(rng)); }, L[j], U[j], rng);
         }
         X.push_back(std::move(v));
     }
@@ -119,10 +116,9 @@ void Initializer::sample_cauchy(const Problem& prob, std::mt19937_64& rng, int N
     for(int i=0;i<NP;++i){
         Vec v(D,0.0);
         for(int j=0;j<D;++j){
-            double m = 0.5*(L[j]+U[j]);
-            double s = 0.25*(U[j]-L[j]);
-            double x = m + s * cauchy(rng, gamma);
-            v[j] = clamp(x, L[j], U[j]);
+            const double m = 0.5*(L[j]+U[j]);
+            const double s = 0.25*(U[j]-L[j]);
+            v[j] = truncated([&]{ return m + s * cauchy(rng, gamma); }, L[j], U[j], rng);
         }
         X.push_back(std::move(v));
     }
@@ -139,10 +135,9 @@ void Initializer::sample_laplace(const Problem& prob, std::mt19937_64& rng, int 
     for(int i=0;i<NP;++i){
         Vec v(D,0.0);
         for(int j=0;j<D;++j){
-            double m = 0.5*(L[j]+U[j]);
-            double s = 0.25*(U[j]-L[j]);
-            double x = m + s * laplace(rng, mu, b);
-            v[j] = clamp(x, L[j], U[j]);
+            const double m = 0.5*(L[j]+U[j]);
+            const double s = 0.25*(U[j]-L[j]);
+            v[j] = truncated([&]{ return m + s * laplace(rng, mu, b); }, L[j], U[j], rng);
         }
         X.push_back(std::move(v));
     }
@@ -153,12 +148,14 @@ void Initializer::sample_lognorm(const Problem& prob, std::mt19937_64& rng, int 
     const Vec& L = prob.lb(); const Vec& U = prob.ub();
     for(int i=0;i<NP;++i){
         Vec v(D,0.0);
+        // BUGFIX (coverage): x = m + s*(z-1) with z > 0 can never be below
+        // m - s, so the lowest quarter of every coordinate was never
+        // sampled. The log-normal now starts at the lower bound:
+        // x = L + (range/2) * exp(mu + sigma*N(0,1)), i.e. its median is the
+        // centre of the box for mu = 0 (mu shifts it on the log scale).
         for(int j=0;j<D;++j){
-            double z = std::exp(mu + sigma*box_muller(rng));
-            double m = 0.5*(L[j]+U[j]);
-            double s = 0.25*(U[j]-L[j]);
-            double x = m + s*(z-1.0);
-            v[j] = clamp(x, L[j], U[j]);
+            const double half = 0.5*(U[j]-L[j]);
+            v[j] = truncated([&]{ return L[j] + half * std::exp(mu + sigma*box_muller(rng)); }, L[j], U[j], rng);
         }
         X.push_back(std::move(v));
     }
@@ -167,14 +164,17 @@ void Initializer::sample_lognorm(const Problem& prob, std::mt19937_64& rng, int 
 void Initializer::sample_expon(const Problem& prob, std::mt19937_64& rng, int NP, std::vector<Vec>& X, double lambda){
     const int D = prob.dimension();
     const Vec& L = prob.lb(); const Vec& U = prob.ub();
+    // BUGFIX (coverage): x = m + s*(E-1) with E >= 0 can never be below
+    // m - s, so the lowest quarter of every coordinate was never sampled.
+    // The exponential now starts at the lower bound with its mean at the
+    // centre of the box (density decreasing from L towards U):
+    // x = L + (range/2) * lambda * E,  E ~ Exp(lambda).
     std::exponential_distribution<double> E(lambda);
     for(int i=0;i<NP;++i){
         Vec v(D,0.0);
         for(int j=0;j<D;++j){
-            double m = 0.5*(L[j]+U[j]);
-            double s = 0.25*(U[j]-L[j]);
-            double x = m + s*(E(rng) - 1.0);
-            v[j] = clamp(x, L[j], U[j]);
+            const double half = 0.5*(U[j]-L[j]);
+            v[j] = truncated([&]{ return L[j] + half * lambda * E(rng); }, L[j], U[j], rng);
         }
         X.push_back(std::move(v));
     }
@@ -212,10 +212,9 @@ void Initializer::sample_levy(const Problem& prob, std::mt19937_64& rng, int NP,
     for(int i=0;i<NP;++i){
         Vec v(D,0.0);
         for(int j=0;j<D;++j){
-            double m = 0.5*(L[j]+U[j]);
-            double s = 0.1*(U[j]-L[j]);
-            double x = m + s * levy_mantegna(rng, c);
-            v[j] = clamp(x, L[j], U[j]);
+            const double m = 0.5*(L[j]+U[j]);
+            const double s = 0.1*(U[j]-L[j]);
+            v[j] = truncated([&]{ return m + s * levy_mantegna(rng, c); }, L[j], U[j], rng);
         }
         X.push_back(std::move(v));
     }
@@ -255,20 +254,34 @@ std::vector<int> Initializer::first_primes(int k){
     int x=2; while((int)primes.size()<k){ if(isPrime(x)) primes.push_back(x); ++x; }
     return primes;
 }
-void Initializer::sample_halton(const Problem& prob, int NP, std::vector<Vec>& X){
+// BUGFIX (identical runs): the Halton points do not depend on the RNG, so
+// every independent run started from exactly the same initial population.
+// A random shift per coordinate (Cranley-Patterson rotation, u <- frac(u +
+// shift_j)) keeps the low-discrepancy structure while giving every run seed
+// its own point set.
+void Initializer::sample_halton(const Problem& prob, std::mt19937_64& rng, int NP, std::vector<Vec>& X){
     const int D = prob.dimension();
     std::vector<int> bases = first_primes(D);
+    std::uniform_real_distribution<double> U01(0.0, 1.0);
+    std::vector<double> shift(D);
+    for (int j=0;j<D;++j) shift[j] = U01(rng);
     std::vector<Vec> X01; X01.reserve(NP);
     for (int i=1;i<=NP;++i){
         Vec u(D,0.0);
         for (int j=0;j<D;++j){
-            u[j] = halton_index(i, bases[j]);
+            double w = halton_index(i, bases[j]) + shift[j];
+            u[j] = w - std::floor(w);
         }
         X01.push_back(std::move(u));
     }
     scale01_to_bounds(prob, X01, X);
 }
 
+// Opposition-based SAMPLING: half of the points uniform, the other half their
+// opposites L + U - x. Unlike opposition-based learning in the strict sense
+// (Rahnamayan et al. 2008), no selection of the fittest NP of the 2*NP
+// points is made -- the initializer does not evaluate anything (it is also
+// used for the --features landscape samples).
 void Initializer::sample_oppositional(const Problem& prob, std::mt19937_64& rng, int NP, std::vector<Vec>& X){
     int half = NP/2;
     std::vector<Vec> base;

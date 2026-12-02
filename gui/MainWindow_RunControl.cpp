@@ -173,6 +173,197 @@ void MainWindow::onRunClicked() {
     return;
   }
 
+  // Integrity audit mode (mode 8): every method selected in the Methods list
+  // goes through the checks of src/mode_audit.cpp ("--audit"). The settings
+  // come from the audit panel (kept in the [audit] section of the settings
+  // file); the CLI runs with the GUI's settings snapshot, so each method is
+  // audited with its own section exactly as in a normal run.
+  if (currentMode == 8) {
+    QStringList methods;
+    if (batchMethodsList_) {
+      for (auto* item : batchMethodsList_->selectedItems()) {
+        const QString shortName = item->data(Qt::UserRole).toString();
+        methods << (shortName.isEmpty() ? item->text().trimmed() : shortName);
+      }
+    }
+    if (methods.isEmpty()) {
+      QMessageBox::warning(this, "Integrity audit",
+        "Select at least one method in the Methods list on the left.");
+      return;
+    }
+    static const char* const kCheckKeys[7] = {"center", "sbias", "budget", "bounds", "repro", "consistency", "behaviour"};
+    QStringList checks;
+    for (int i = 0; i < 7; ++i)
+      if (auditCheckBoxes_[i] && auditCheckBoxes_[i]->isChecked()) checks << kCheckKeys[i];
+    if (checks.isEmpty()) {
+      QMessageBox::warning(this, "Integrity audit", "Select at least one check in the Integrity audit settings.");
+      return;
+    }
+    // Problems, as in Batch run: the Problems list with its per-problem
+    // dimensions ("name:D" for the CLI). Needed by every check except the
+    // centre-bias and structural-bias ones.
+    const bool needsProblems = checks.contains("budget") || checks.contains("bounds") || checks.contains("repro")
+                               || checks.contains("consistency") || checks.contains("behaviour");
+    QStringList problemsArg;
+    {
+      const int userDim = (dimSpin_ ? std::max(2, dimSpin_->value()) : 2);
+      for (const QString& key : selectedBatchProblemShortNames()) {
+        const QString item = QString("%1:%2").arg(batchBaseProblemShort(key)).arg(batchDimForProblem(key, userDim));
+        if (!problemsArg.contains(item)) problemsArg << item;
+      }
+    }
+    if (needsProblems && problemsArg.isEmpty()) {
+      QMessageBox::warning(this, "Integrity audit",
+        "Select at least one problem in the Problems list (used by the budget, out-of-box, reproducibility, "
+        "reported-result and behaviour checks), or untick those checks.");
+      return;
+    }
+    QStringList centerArg;
+    if (auditCenterList_)
+      for (auto* it : auditCenterList_->selectedItems()) centerArg << it->data(Qt::UserRole).toString();
+    if (checks.contains("center") && centerArg.isEmpty()) {
+      QMessageBox::warning(this, "Integrity audit",
+        "Select at least one problem in the Centre-bias problems list, or untick the Centre bias check.");
+      return;
+    }
+    saveAuditSettingsToCfg();
+
+    const QString tabTitle = (methods.size() <= 3)
+      ? QString("audit[%1]").arg(methods.join('+'))
+      : QString("audit[%1 methods]").arg(methods.size());
+    const int outIdx = createOutputRunTab(tabTitle, QString(), 0);
+    if (outIdx >= 0 && outputTabs_) outputTabs_->setCurrentIndex(outIdx);
+    activeOutputRunIndex_ = outIdx;
+
+    const QString prefix = QString("audit_%1").arg(QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss"));
+    if (auto* tab = outputTab(outIdx)) tab->auditOutPrefix = prefix;
+
+    QStringList args;
+    args << "--audit" << "--methods" << methods.join(',')
+         << "--checks" << checks.join(',')
+         << "--runs" << QString::number(auditRunsSpin_ ? auditRunsSpin_->value() : 10)
+         << "--dim" << QString::number(auditDimSpin_ ? auditDimSpin_->value() : 10)
+         << "--center-shift" << QString::number(auditShiftSpin_ ? auditShiftSpin_->value() : 0.25, 'f', 2)
+         << "--center-decomposition" << QString((auditDecompChk_ && !auditDecompChk_->isChecked()) ? "0" : "1")
+         << "--evals-per-dim" << QString::number(auditEvalsPerDimSpin_ ? auditEvalsPerDimSpin_->value() : 1000)
+         << "--sb-runs" << QString::number(auditSbRunsSpin_ ? auditSbRunsSpin_->value() : 50)
+         << "--sb-dim" << QString::number(auditSbDimSpin_ ? auditSbDimSpin_->value() : 30)
+         << "--sb-evals" << QString::number(auditSbEvalsSpin_ ? auditSbEvalsSpin_->value() : 10000)
+         << "--behaviour-runs" << QString::number(auditBehaviourRunsSpin_ ? auditBehaviourRunsSpin_->value() : 5)
+         << "--threads" << QString::number(auditThreadsSpin_ ? auditThreadsSpin_->value() : 4);
+    if (auditGlobalBudgetChk_ && auditGlobalBudgetChk_->isChecked()) args << "--global-budget";
+    if (!problemsArg.isEmpty()) args << "--problems" << problemsArg.join(',');
+    if (!centerArg.isEmpty()) args << "--center-problems" << centerArg.join(',');
+    if (auditVariantsChk_ && auditVariantsChk_->isChecked()) args << "--with-variants";
+    args << "--out-prefix" << prefix;
+
+    lastArgs_ = args;
+    lastHadDimension_ = false;
+    processTextBuffer_.clear();
+
+    appendLog("----------------------------------------");
+    appendLog("Running: " + cliPath() + " " + args.join(' '));
+
+    startCliProcess(args);
+    return;
+  }
+
+  // Novelty / equivalence mode (mode 9): every method selected in the Methods
+  // list (the candidates) is compared with every method of the Reference
+  // methods list on the problems of the Problems list (src/mode_novelty.cpp,
+  // "--novelty"). Settings come from the novelty panel ([novelty] section);
+  // the CLI runs with the GUI's settings snapshot, so every method runs with
+  // its own section exactly as in a normal run.
+  if (currentMode == 9) {
+    QStringList refs;
+    if (noveltyRefList_)
+      for (int i = 0; i < noveltyRefList_->count(); ++i)
+        if (auto* it = noveltyRefList_->item(i); it && it->isSelected()) refs << it->data(Qt::UserRole).toString();
+    QStringList candidates;
+    if (batchMethodsList_) {
+      for (auto* item : batchMethodsList_->selectedItems()) {
+        const QString shortName = item->data(Qt::UserRole).toString();
+        const QString m = shortName.isEmpty() ? item->text().trimmed() : shortName;
+        if (!refs.contains(m) && !candidates.contains(m)) candidates << m;   // a reference is not also a candidate
+      }
+    }
+    if (refs.isEmpty()) {
+      QMessageBox::warning(this, "Novelty", "Select at least one method in the Reference methods list.");
+      return;
+    }
+    if (candidates.isEmpty()) {
+      QMessageBox::warning(this, "Novelty",
+        "Select at least one method in the Methods list on the left (the candidates) that is not also a "
+        "reference method.");
+      return;
+    }
+    QStringList problemsArg;
+    {
+      const int userDim = (dimSpin_ ? std::max(2, dimSpin_->value()) : 2);
+      for (const QString& key : selectedBatchProblemShortNames()) {
+        const QString item = QString("%1:%2").arg(batchBaseProblemShort(key)).arg(batchDimForProblem(key, userDim));
+        if (!problemsArg.contains(item)) problemsArg << item;
+      }
+    }
+    if (problemsArg.isEmpty()) {
+      QMessageBox::warning(this, "Novelty",
+        "Select at least one problem in the Problems list. Problems whose optimum is not at the centre of the "
+        "box (e.g. the CEC 2017 functions) are the right choice.");
+      return;
+    }
+    static const char* const kFeatKeys[8] = {"diversity", "dist_to_best", "improvement_rate", "near_bound",
+                                             "dist_to_centre", "best_coord_share", "move_dim", "step"};
+    QStringList features;
+    for (int i = 0; i < 8; ++i)
+      if (noveltyFeatureChks_[i] && noveltyFeatureChks_[i]->isChecked()) features << kFeatKeys[i];
+    if (features.isEmpty()) {
+      QMessageBox::warning(this, "Novelty", "Select at least one fingerprint feature in the Novelty settings.");
+      return;
+    }
+    saveNoveltySettingsToCfg();
+
+    const QString tabTitle = (candidates.size() <= 3)
+      ? QString("novelty[%1]").arg(candidates.join('+'))
+      : QString("novelty[%1 methods]").arg(candidates.size());
+    const int outIdx = createOutputRunTab(tabTitle, QString(), 0);
+    if (outIdx >= 0 && outputTabs_) outputTabs_->setCurrentIndex(outIdx);
+    activeOutputRunIndex_ = outIdx;
+
+    const QString prefix = QString("novelty_%1").arg(QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss"));
+    if (auto* tab = outputTab(outIdx)) tab->noveltyOutPrefix = prefix;
+
+    QStringList args;
+    args << "--novelty" << "--methods" << candidates.join(',') << "--references" << refs.join(',')
+         << "--problems" << problemsArg.join(',')
+         << "--runs" << QString::number(noveltyRunsSpin_ ? noveltyRunsSpin_->value() : 30);
+    if (noveltyGlobalBudgetChk_ && noveltyGlobalBudgetChk_->isChecked())
+      args << "--global-budget";
+    else
+      args << "--evals-per-dim" << QString::number(noveltyEvalsPerDimSpin_ ? noveltyEvalsPerDimSpin_->value() : 1000);
+    args << "--population" << QString::number(noveltyPopulationSpin_ ? noveltyPopulationSpin_->value() : 0)
+         << "--k" << QString::number(noveltyKSpin_ ? noveltyKSpin_->value() : 5)
+         << "--permutations" << QString::number(noveltyPermSpin_ ? noveltyPermSpin_->value() : 999)
+         << "--bootstrap" << QString::number(noveltyBootSpin_ ? noveltyBootSpin_->value() : 2999)
+         << "--alpha" << QString::number(noveltyAlphaSpin_ ? noveltyAlphaSpin_->value() : 0.05, 'g', 6)
+         << "--separation-margin" << QString::number(noveltySepMarginSpin_ ? noveltySepMarginSpin_->value() : 0.2, 'g', 6)
+         << "--performance-margin" << QString::number(noveltyPerfMarginSpin_ ? noveltyPerfMarginSpin_->value() : 0.14, 'g', 6)
+         << "--features" << features.join(',')
+         << "--null-control" << QString((noveltyNullControlChk_ && !noveltyNullControlChk_->isChecked()) ? "0" : "1")
+         << "--all-pairs" << QString((noveltyAllPairsChk_ && !noveltyAllPairsChk_->isChecked()) ? "0" : "1")
+         << "--threads" << QString::number(noveltyThreadsSpin_ ? noveltyThreadsSpin_->value() : 0)
+         << "--out-prefix" << prefix;
+
+    lastArgs_ = args;
+    lastHadDimension_ = false;
+    processTextBuffer_.clear();
+
+    appendLog("----------------------------------------");
+    appendLog("Running: " + cliPath() + " " + args.join(' '));
+
+    startCliProcess(args);
+    return;
+  }
+
   // For Single run: also ensure sensitivity is disabled.
   const bool isSensRun = (runModeBox_ && (runModeBox_->currentData().toInt() == 2 || runModeBox_->currentData().toInt() == 3));
   if (!isSensRun && cfg_ && cfg_->isLoaded()) {
@@ -454,7 +645,8 @@ void MainWindow::updateRunBtn(bool running) {
     const int mode = runModeBox_ ? runModeBox_->currentData().toInt() : 0;
     runBtn_->setIcon(makeTintedIcon(style()->standardIcon(QStyle::SP_MediaPlay), QColor(0, 160, 0), QSize(20, 20), 2.0));
     runBtn_->setStyleSheet("QPushButton { color: #00a000; font-weight: bold; }");
-    runBtn_->setText(mode == 1 ? "Run batch" : mode == 2 ? "Run sensitivity" : mode == 3 ? "Run problem sens." : "Run");
+    runBtn_->setText(mode == 1 ? "Run batch" : mode == 2 ? "Run sensitivity" : mode == 3 ? "Run problem sens." :
+                     mode == 8 ? "Run audit" : mode == 9 ? "Run novelty" : "Run");
   }
 }
 
@@ -495,6 +687,20 @@ void MainWindow::onRunModeChanged(int /*index*/) {
     // always targets the single problem/dim picked in the main dropdown,
     // exactly like Single run).
     populateBatchLists();
+  }
+  if (mode == 8) {
+    // Integrity audit: Methods / Problems lists of the Batch panel, its own
+    // Centre-bias problems list and settings panel.
+    populateBatchLists();
+    populateAuditCenterList();
+    loadAuditSettingsFromCfg();
+  }
+  if (mode == 9) {
+    // Novelty: Methods (candidates) / Problems lists of the Batch panel, its
+    // own Reference methods list and settings panel.
+    populateBatchLists();
+    populateNoveltyReferenceList();
+    loadNoveltySettingsFromCfg();
   }
 
   // Keep the runs info label up to date.
@@ -542,14 +748,24 @@ void MainWindow::updateBatchPanelVisibility() {
   const bool isPipeline = (mode == 5);
   const bool isNNLandscape = (mode == 6);
   const bool isPortfolio = (mode == 7);
+  const bool isAudit = (mode == 8);
+  const bool isNovelty = (mode == 9);
   // The unified pipeline mode reuses the exact same method/problem selection
   // lists as Batch run (batchMethodsList_/batchProblemsList_ inside
   // batchPanel_), including per-problem dimension overrides -- see
   // onRunPipelineBatch() / onRunPipelineFeatures(). Portfolio mode reuses
   // only the METHODS half of that same panel, as its candidate pool.
-  const bool showBatchSelectionLists = (isBatch || isPipeline || isPortfolio);
+  const bool showBatchSelectionLists = (isBatch || isPipeline || isPortfolio || isAudit || isNovelty);
 
   if (batchPanel_) batchPanel_->setVisible(showBatchSelectionLists);
+  // Integrity audit: the Batch panel's Methods and Problems lists plus its
+  // own Centre-bias problems list and settings panel.
+  if (auditCenterBox_) auditCenterBox_->setVisible(isAudit);
+  if (auditPanel_) auditPanel_->setVisible(isAudit);
+  // Novelty: the Batch panel's Methods (candidates) and Problems lists plus
+  // its own Reference methods list and settings panel.
+  if (noveltyRefBox_) noveltyRefBox_->setVisible(isNovelty);
+  if (noveltyPanel_) noveltyPanel_->setVisible(isNovelty);
   // Portfolio mode now uses the Batch panel's Problems list too (multi-select,
   // with the same per-problem dim overrides Batch run already supports),
   // not just its Methods list -- every candidate method is relayed across
@@ -559,7 +775,7 @@ void MainWindow::updateBatchPanelVisibility() {
   if (pipelinePanel_) pipelinePanel_->setVisible(isPipeline);
   if (nnLandscapePanel_) nnLandscapePanel_->setVisible(isNNLandscape);
   if (nnActionPanel_) nnActionPanel_->setVisible(isNNLandscape);
-  if (loadExperimentCsvBtn_) loadExperimentCsvBtn_->setVisible(isBatch || isAnySensitivity);
+  if (loadExperimentCsvBtn_) loadExperimentCsvBtn_->setVisible(!isPipeline && !isNNLandscape);  // modes 5 and 6 have their own "Load previous experiment..." button
   if (sensProblemPanel_) sensProblemPanel_->setVisible(isSensitivity);  // only mode 2; mode 3 uses main dropdown
   if (settingsBox_) {
     if (auto* row = settingsBox_->findChild<QWidget*>("batchMethodSettingsRow")) {
@@ -572,13 +788,13 @@ void MainWindow::updateBatchPanelVisibility() {
   if (auto* box = findChild<QGroupBox*>("batchSettingsBox")) {
     box->setVisible(isBatch);
   }
-  // Save/Load batch selection are useful for the pipeline mode too, since
-  // it uses the exact same method/problem selection lists.
+  // Save/Load batch selection are useful for the pipeline, portfolio and integrity audit modes too,
+  // since they use the exact same method/problem selection lists.
   if (auto* btn = findChild<QPushButton*>("saveBatchSelectionBtn")) {
-    btn->setVisible(isBatch || isPipeline);
+    btn->setVisible(isBatch || isPipeline || isPortfolio || isAudit || isNovelty);
   }
   if (auto* btn = findChild<QPushButton*>("loadBatchSelectionBtn")) {
-    btn->setVisible(isBatch || isPipeline);
+    btn->setVisible(isBatch || isPipeline || isPortfolio || isAudit || isNovelty);
   }
   if (nnSaveSelectionBtn_) nnSaveSelectionBtn_->setVisible(isNNLandscape);
   if (nnLoadSelectionBtn_) nnLoadSelectionBtn_->setVisible(isNNLandscape);
@@ -606,8 +822,8 @@ void MainWindow::updateBatchPanelVisibility() {
   // single-run dropdowns are hidden (their own panel is used instead; the pipeline
   // mode is problem-only for stage 2 but method+problem for stage 1, both covered
   // by batchPanel_; NN landscape mode has its own dataset/optimizer selection).
-  const bool showMethod   = !isBatch && !isPipeline && !isMultiObjective && !isNNLandscape && !isPortfolio;
-  const bool showProbDim  = !isBatch && !isPipeline && !isSensitivity && !isMultiObjective && !isNNLandscape && !isPortfolio;  // mode 3 keeps problem/dim visible; mode 7 (Portfolio) now sources problems from the Batch panel's Problems list instead (multi-problem support)
+  const bool showMethod   = !isBatch && !isPipeline && !isMultiObjective && !isNNLandscape && !isPortfolio && !isAudit && !isNovelty;
+  const bool showProbDim  = !isBatch && !isPipeline && !isSensitivity && !isMultiObjective && !isNNLandscape && !isPortfolio && !isAudit && !isNovelty;  // mode 3 keeps problem/dim visible; mode 7 (Portfolio) now sources problems from the Batch panel's Problems list instead (multi-problem support)
 
   if (methodBox_) methodBox_->setVisible(showMethod);
   if (problemBox_) problemBox_->setVisible(showProbDim);
@@ -1393,7 +1609,42 @@ void MainWindow::singleHandleProcessOutput(const QString& cleaned) {
   if (!singleUiFlushTimer_->isActive()) {
     singleUiFlushTimer_->start();
   }
-  // Progress is driven by onProgressPollTick() which polls the convergence CSV.
+  // Progress is driven by onProgressPollTick() which polls the convergence CSV
+  // -- except in the integrity audit, which writes no convergence CSV: there
+  // it follows the CLI's "[audit] (k/N) <method> ... done" lines.
+  // The novelty mode (9) prints the same lines with "[novelty]", then
+  // "[novelty] testing N pair(s) ..." for its final (pair test) phase.
+  const int progressMode = runModeBox_ ? runModeBox_->currentData().toInt() : 0;
+  if (progressMode == 8 || progressMode == 9) {
+    static const QRegularExpression reStartAudit(QStringLiteral(R"(\[audit\] \((\d+)/(\d+)\) (\S+))"));
+    static const QRegularExpression reStartNovelty(QStringLiteral(R"(\[novelty\] \((\d+)/(\d+)\) (\S+))"));
+    static const QRegularExpression reDone(QStringLiteral(R"(\((\d+)/(\d+)\) \S+ \.\.\. done)"));
+    static const QRegularExpression rePairs(QStringLiteral(R"(\[novelty\] testing (\d+) pair)"));
+    const QRegularExpression& reStart = (progressMode == 9) ? reStartNovelty : reStartAudit;
+    auditTextCarry_ += cleaned;
+    bool changed = false;
+    for (auto it = reStart.globalMatch(auditTextCarry_); it.hasNext();) {
+      const auto m = it.next();
+      auditMethodsTotal_ = m.captured(2).toInt();
+      auditCurrentMethod_ = m.captured(3);
+      auditMethodsDone_ = std::max(auditMethodsDone_, m.captured(1).toInt() - 1);
+      changed = true;
+    }
+    for (auto it = reDone.globalMatch(auditTextCarry_); it.hasNext();) {
+      const auto m = it.next();
+      auditMethodsDone_ = std::max(auditMethodsDone_, m.captured(1).toInt());
+      changed = true;
+    }
+    if (progressMode == 9 && rePairs.match(auditTextCarry_).hasMatch()) {
+      auditMethodsDone_ = auditMethodsTotal_;
+      auditCurrentMethod_ = QStringLiteral("pair tests");
+      changed = true;
+    }
+    // keep only the unfinished last line for the next chunk
+    const int nl = auditTextCarry_.lastIndexOf('\n');
+    if (nl >= 0) auditTextCarry_ = auditTextCarry_.mid(nl + 1);
+    if (changed) updateSingleBatchProgress();
+  }
 }
 
 void MainWindow::flushSingleUiLog() {
@@ -1688,7 +1939,10 @@ void MainWindow::parseSummaryCsvForSensPoint(const QString& csvPath, SensPointRe
     out.runs        = int(rows[0].value(cRuns, double(rows.size())));
     out.meanEvals   = rows[0].value(cMeanEv, 0.0);
     out.stdevEvals  = rows[0].value(cStdevEv, 0.0);
-    out.successRate = rows[0].value(cSuccess, 100.0);
+    // An empty success_rate cell means "not defined" (the problem has no
+    // known optimum f*, see include/success.h): kept as NaN, not 100%.
+    out.successRate = cSuccess.isEmpty() ? 100.0
+                    : rows[0].value(cSuccess, std::numeric_limits<double>::quiet_NaN());
     out.valid       = true;
 
     // If max_f was NOT in the summary CSV, try the companion convergence CSV
@@ -1823,7 +2077,7 @@ void MainWindow::writeSensGroupCsv(const SensGroup& group, const QString& wd) {
           << QString::number(r.maxF,        'g', 10)
           << QString::number(r.meanEvals,   'g', 10)
           << QString::number(r.stdevEvals,  'g', 10)
-          << QString::number(r.successRate, 'f', 3);
+          << (std::isfinite(r.successRate) ? QString::number(r.successRate, 'f', 3) : QString());
     } else {
       // Write empty cells if parsing failed — at least the user sees the structure.
       row << "0" << "" << "" << "" << "" << "" << "" << "";
@@ -1837,6 +2091,40 @@ void MainWindow::updateSingleBatchProgress() {
   if (!outputProgressBar_ || singleRunsPerJob_ <= 0) return;
 
   const int mode = runModeBox_ ? runModeBox_->currentData().toInt() : 0;
+
+  // Integrity audit / novelty: "Method k/N" from the CLI output (see
+  // singleHandleProcessOutput()); the [global] runs count does not apply.
+  if (mode == 8 || mode == 9) {
+    if (auditMethodsTotal_ <= 0) {
+      outputProgressBar_->setRange(0, 0);   // busy until the first method starts
+      outputProgressBar_->setFormat(mode == 9 ? "Starting novelty test..." : "Starting audit...");
+      outputProgressDeterminate_ = false;
+      return;
+    }
+    if (mode == 9 && auditCurrentMethod_ == QLatin1String("pair tests")) {
+      outputProgressBar_->setRange(0, 0);   // the pair tests print no intermediate progress
+      outputProgressBar_->setFormat("All methods run; testing the pairs...");
+      outputProgressDeterminate_ = false;
+      return;
+    }
+    const int done = qBound(0, auditMethodsDone_, auditMethodsTotal_);
+    const int pct = qBound(0, int(100.0 * done / auditMethodsTotal_), 99);
+    outputProgressBar_->setRange(0, 100);
+    outputProgressBar_->setValue(pct);
+    outputProgressDeterminate_ = true;
+    const int cur = std::min(done + 1, auditMethodsTotal_);
+    outputProgressBar_->setFormat(QString("Method %1/%2 (%3) \u2014 %4%")
+      .arg(cur).arg(auditMethodsTotal_).arg(auditCurrentMethod_).arg(pct));
+    return;
+  }
+  // Portfolio: no convergence CSV and no global run count either; a busy bar
+  // is honest, "Run 1/30" was not.
+  if (mode == 7) {
+    outputProgressBar_->setRange(0, 0);
+    outputProgressBar_->setFormat("Running...");
+    outputProgressDeterminate_ = false;
+    return;
+  }
 
   // currentRunNumber_ is set by parsing "[ Run X ]" from CLI output.
   // It is 1-based, so run 1 = start of first run (0% done for that run).
@@ -1877,6 +2165,10 @@ void MainWindow::updateSingleBatchProgress() {
 
 void MainWindow::onProgressPollTick() {
   if (!outputProgressBar_ || singleRunsPerJob_ <= 0) return;
+  if (runModeBox_) {
+    const int m = runModeBox_->currentData().toInt();
+    if (m == 7 || m == 8 || m == 9) return;   // no convergence CSV; see updateSingleBatchProgress()
+  }
 
   // Search for a convergence CSV created after this process started.
   const QStringList searchDirs = { progressPollDir_ + "/csv", progressPollDir_ };
@@ -4761,5 +5053,319 @@ void MainWindow::onExportParetoTable() {
   }
 }
 
+
+
+// Integrity audit settings <-> [audit] section of the settings file. The
+// GUI's ConfigFile::value() returns the raw rest of the line, so anything
+// after ';' or '#' is dropped before parsing.
+void MainWindow::loadAuditSettingsFromCfg() {
+  if (!cfg_) return;
+  auto raw = [this](const char* key) -> QString {
+    QString v = cfg_->value("audit", key, QString());
+    for (const QChar c : {QChar(';'), QChar('#')}) {
+      const int cut = v.indexOf(c);
+      if (cut >= 0) v = v.left(cut);
+    }
+    return v.trimmed();
+  };
+  auto setSpin = [&](QSpinBox* sp, const char* key) {
+    if (!sp) return;
+    bool ok = false;
+    const double v = raw(key).toDouble(&ok);
+    if (ok) { QSignalBlocker b(sp); sp->setValue((int)std::llround(v)); }
+  };
+  setSpin(auditRunsSpin_, "runs");
+  setSpin(auditDimSpin_, "dim");
+  setSpin(auditEvalsPerDimSpin_, "evals_per_dim");
+  setSpin(auditSbRunsSpin_, "sb_runs");
+  setSpin(auditSbDimSpin_, "sb_dim");
+  setSpin(auditSbEvalsSpin_, "sb_evals");
+  setSpin(auditBehaviourRunsSpin_, "behaviour_runs");
+  setSpin(auditThreadsSpin_, "threads");
+  auto setChk = [&](QCheckBox* c, const char* key, bool def) {
+    if (!c) return;
+    const QString u = raw(key).toLower();
+    QSignalBlocker b(c);
+    c->setChecked(u.isEmpty() ? def : (u == "1" || u == "true" || u == "yes" || u == "on"));
+  };
+  setChk(auditDecompChk_, "center_decomposition", true);
+  if (auditVariantsChk_ && auditVariantsChk_->isEnabled()) setChk(auditVariantsChk_, "ablation_variants", false);
+  if (auditShiftSpin_) {
+    bool ok = false;
+    const double v = raw("center_shift").toDouble(&ok);
+    if (ok && v >= 0.0 && v <= 0.9) { QSignalBlocker b(auditShiftSpin_); auditShiftSpin_->setValue(v); }
+  }
+  // Values shared with the other modes, read from [global] (shown, not copied).
+  auto globalRaw = [this](const char* key) -> QString {
+    QString v = cfg_->value("global", key, QString());
+    for (const QChar c : {QChar(';'), QChar('#')}) {
+      const int cut = v.indexOf(c);
+      if (cut >= 0) v = v.left(cut);
+    }
+    return v.trimmed();
+  };
+  if (auditGlobalBudgetChk_) {
+    const QString me = globalRaw("max_evals");
+    auditGlobalBudgetChk_->setText(me.isEmpty() ? QString("Use [global] max_evals")
+                                                : QString("Use [global] max_evals (%1)").arg(me));
+    const QString u = raw("use_global_budget").toLower();
+    QSignalBlocker b(auditGlobalBudgetChk_);
+    auditGlobalBudgetChk_->setChecked(u == "1" || u == "true" || u == "yes" || u == "on");
+    if (auditEvalsPerDimSpin_) auditEvalsPerDimSpin_->setEnabled(!auditGlobalBudgetChk_->isChecked());
+  }
+  if (auditSeedLbl_) {
+    const QString sb = globalRaw("seed_base");
+    auditSeedLbl_->setText(QString("%1  (seed_base of the Global settings)").arg(sb.isEmpty() ? QString("1337") : sb));
+  }
+  // Centre-bias problems: the selection is kept in [audit] center_problems.
+  if (auditCenterList_) {
+    QString cprobs = raw("center_problems");
+    if (cprobs.isEmpty()) cprobs = "sphere,ellipsoidal,cigar,rastrigin,ackley,griewank,salomon,alpine1";
+    QSet<QString> wanted;
+    for (const QString& p : cprobs.toLower().split(QRegularExpression("[,;\\s]+"), Qt::SkipEmptyParts))
+      wanted.insert(p.section(':', 0, 0).trimmed());
+    QSignalBlocker b(auditCenterList_);
+    for (int i = 0; i < auditCenterList_->count(); ++i)
+      if (auto* it = auditCenterList_->item(i)) it->setSelected(wanted.contains(it->data(Qt::UserRole).toString()));
+  }
+  const QString checks = raw("checks").toLower();
+  static const char* const kCheckKeys[7] = {"center", "sbias", "budget", "bounds", "repro", "consistency", "behaviour"};
+  const QStringList list = checks.split(QRegularExpression("[,\\s]+"), Qt::SkipEmptyParts);
+  const bool all = list.isEmpty() || list.contains("all");
+  for (int i = 0; i < 7; ++i)
+    if (auditCheckBoxes_[i]) auditCheckBoxes_[i]->setChecked(all || list.contains(kCheckKeys[i]));
+}
+
+void MainWindow::saveAuditSettingsToCfg() {
+  if (!cfg_) return;
+  static const char* const kCheckKeys[7] = {"center", "sbias", "budget", "bounds", "repro", "consistency", "behaviour"};
+  QStringList checks;
+  bool all = true;
+  for (int i = 0; i < 7; ++i) {
+    if (auditCheckBoxes_[i] && auditCheckBoxes_[i]->isChecked()) checks << kCheckKeys[i];
+    else all = false;
+  }
+  cfg_->setValue("audit", "checks", all ? QString("all") : checks.join(','));
+  if (auditRunsSpin_) cfg_->setValue("audit", "runs", QString::number(auditRunsSpin_->value()));
+  if (auditDimSpin_) cfg_->setValue("audit", "dim", QString::number(auditDimSpin_->value()));
+  if (auditEvalsPerDimSpin_) cfg_->setValue("audit", "evals_per_dim", QString::number(auditEvalsPerDimSpin_->value()));
+  if (auditSbRunsSpin_) cfg_->setValue("audit", "sb_runs", QString::number(auditSbRunsSpin_->value()));
+  if (auditSbDimSpin_) cfg_->setValue("audit", "sb_dim", QString::number(auditSbDimSpin_->value()));
+  if (auditSbEvalsSpin_) cfg_->setValue("audit", "sb_evals", QString::number(auditSbEvalsSpin_->value()));
+  if (auditBehaviourRunsSpin_) cfg_->setValue("audit", "behaviour_runs", QString::number(auditBehaviourRunsSpin_->value()));
+  if (auditThreadsSpin_) cfg_->setValue("audit", "threads", QString::number(auditThreadsSpin_->value()));
+  if (auditShiftSpin_) cfg_->setValue("audit", "center_shift", QString::number(auditShiftSpin_->value(), 'f', 2));
+  if (auditDecompChk_) cfg_->setValue("audit", "center_decomposition", auditDecompChk_->isChecked() ? "1" : "0");
+  if (auditVariantsChk_) cfg_->setValue("audit", "ablation_variants", auditVariantsChk_->isChecked() ? "1" : "0");
+  if (auditGlobalBudgetChk_) cfg_->setValue("audit", "use_global_budget", auditGlobalBudgetChk_->isChecked() ? "1" : "0");
+  if (auditCenterList_) {
+    QStringList sel;
+    for (auto* it : auditCenterList_->selectedItems()) sel << it->data(Qt::UserRole).toString();
+    cfg_->setValue("audit", "center_problems", sel.join(','));
+  }
+}
+
+// Fills the Centre-bias problems list with every problem of the Problem list
+// whose known optimum is exactly the centre of its box (checked once, at its
+// fixed / first allowed dimension or D = 10). Only these make sense for the
+// centre-bias check: it compares each of them with randomly shifted copies.
+void MainWindow::populateAuditCenterList() {
+  if (!auditCenterList_ || !problemBox_) return;
+  if (auditCenterEligible_.isEmpty()) {
+    for (int i = 0; i < problemBox_->count(); ++i) {
+      const QString shortName = problemBox_->itemData(i).toString().trimmed();
+      if (shortName.isEmpty()) continue;
+      const std::string name = shortName.toStdString();
+      try {
+        auto pr = optimsolution::makeProblem(name);
+        if (!pr) continue;
+        int d = optimsolution::getFixedDimOrZero(name);
+        if (d <= 0) {
+          const auto allowed = optimsolution::getAllowedDimsOrEmpty(name);
+          d = allowed.empty() ? 10 : allowed.front();
+        }
+        pr->init(d);
+        if (!pr->hasKnownGlobalOptimum() || pr->hasConstraints()) continue;
+        const auto& xo = pr->globalArgOptimum();
+        if ((int)xo.size() != pr->dimension()) continue;
+        bool centre = true;
+        for (int j = 0; centre && j < pr->dimension(); ++j) {
+          const double lo = pr->lb()[j], hi = pr->ub()[j];
+          if (!std::isfinite(lo) || !std::isfinite(hi)) { centre = false; break; }
+          if (std::fabs(xo[j] - 0.5 * (lo + hi)) > 1e-12 * (hi - lo)) centre = false;
+        }
+        if (centre) auditCenterEligible_ << shortName;
+      } catch (...) {
+        continue;
+      }
+    }
+  }
+  QSet<QString> prev;
+  for (auto* it : auditCenterList_->selectedItems()) prev.insert(it->data(Qt::UserRole).toString());
+  QSignalBlocker b(auditCenterList_);
+  auditCenterList_->clear();
+  for (const QString& p : auditCenterEligible_) {
+    auto* it = new QListWidgetItem(problemDisplayName(p));
+    it->setData(Qt::UserRole, p);
+    auditCenterList_->addItem(it);
+    it->setSelected(prev.contains(p));
+  }
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// Novelty settings <-> [novelty] section of the settings file (same
+// conventions as the audit settings above: ConfigFile::value() returns the
+// raw rest of the line, so anything after ';' or '#' is dropped). The
+// candidates and problems are not stored: the GUI passes them on the command
+// line from the Methods / Problems lists.
+// ──────────────────────────────────────────────────────────────────────
+namespace {
+const char* const kNoveltyFeatureKeys[8] = {"diversity", "dist_to_best", "improvement_rate", "near_bound",
+                                            "dist_to_centre", "best_coord_share", "move_dim", "step"};
+}
+
+void MainWindow::loadNoveltySettingsFromCfg() {
+  if (!cfg_) return;
+  auto rawIn = [this](const char* section, const char* key) -> QString {
+    QString v = cfg_->value(section, key, QString());
+    for (const QChar c : {QChar(';'), QChar('#')}) {
+      const int cut = v.indexOf(c);
+      if (cut >= 0) v = v.left(cut);
+    }
+    return v.trimmed();
+  };
+  auto raw = [&](const char* key) { return rawIn("novelty", key); };
+  auto setSpin = [&](QSpinBox* sp, const char* key) {
+    if (!sp) return;
+    bool ok = false;
+    const double v = raw(key).toDouble(&ok);
+    if (ok) { QSignalBlocker b(sp); sp->setValue((int)std::llround(v)); }
+  };
+  auto setDbl = [&](QDoubleSpinBox* sp, const char* key) {
+    if (!sp) return;
+    bool ok = false;
+    const double v = raw(key).toDouble(&ok);
+    if (ok) { QSignalBlocker b(sp); sp->setValue(v); }
+  };
+  auto setChk = [&](QCheckBox* c, const char* key, bool def) {
+    if (!c) return;
+    const QString v = raw(key).toLower();
+    QSignalBlocker b(c);
+    c->setChecked(v.isEmpty() ? def : (v == "1" || v == "true" || v == "yes" || v == "on"));
+  };
+  setSpin(noveltyRunsSpin_, "runs");
+  setSpin(noveltyEvalsPerDimSpin_, "evals_per_dim");
+  setSpin(noveltyPopulationSpin_, "population");
+  setSpin(noveltyKSpin_, "k");
+  setSpin(noveltyPermSpin_, "permutations");
+  setSpin(noveltyBootSpin_, "bootstrap");
+  setSpin(noveltyThreadsSpin_, "threads");
+  setDbl(noveltyAlphaSpin_, "alpha");
+  setDbl(noveltySepMarginSpin_, "separation_margin");
+  setDbl(noveltyPerfMarginSpin_, "performance_margin");
+  setChk(noveltyNullControlChk_, "null_control", true);
+  setChk(noveltyAllPairsChk_, "all_pairs", true);
+  if (noveltyVariantsChk_ && noveltyVariantsChk_->isEnabled()) setChk(noveltyVariantsChk_, "ablation_variants", false);
+  if (noveltyGlobalBudgetChk_) {
+    const QString me = rawIn("global", "max_evals");
+    noveltyGlobalBudgetChk_->setText(me.isEmpty() ? QString("Use [global] max_evals")
+                                                  : QString("Use [global] max_evals (%1)").arg(me));
+    setChk(noveltyGlobalBudgetChk_, "use_global_budget", false);
+    if (noveltyEvalsPerDimSpin_) noveltyEvalsPerDimSpin_->setEnabled(!noveltyGlobalBudgetChk_->isChecked());
+  }
+  if (noveltySeedLbl_) {
+    const QString sb = rawIn("global", "seed_base");
+    noveltySeedLbl_->setText(QString("%1  (seed_base of the Global settings)").arg(sb.isEmpty() ? QString("1337") : sb));
+  }
+  // features: "default" (all but step), "all", or a list of names
+  {
+    const QString f = raw("features").toLower();
+    QStringList list;
+    for (const QString& x : f.split(',', Qt::SkipEmptyParts)) list << x.trimmed();
+    const bool all = (f == "all");
+    const bool def = f.isEmpty() || f == "default";
+    for (int i = 0; i < 8; ++i) {
+      if (!noveltyFeatureChks_[i]) continue;
+      QSignalBlocker b(noveltyFeatureChks_[i]);
+      noveltyFeatureChks_[i]->setChecked(all || (def ? i < 7 : list.contains(QString::fromLatin1(kNoveltyFeatureKeys[i]))));
+    }
+  }
+}
+
+void MainWindow::saveNoveltySettingsToCfg() {
+  if (!cfg_) return;
+  auto setI = [this](const char* key, QSpinBox* sp) { if (sp) cfg_->setValue("novelty", key, QString::number(sp->value())); };
+  auto setD = [this](const char* key, QDoubleSpinBox* sp) {
+    if (sp) cfg_->setValue("novelty", key, QString::number(sp->value(), 'g', 6));
+  };
+  auto setB = [this](const char* key, QCheckBox* c) { if (c) cfg_->setValue("novelty", key, c->isChecked() ? "1" : "0"); };
+  setI("runs", noveltyRunsSpin_);
+  setI("evals_per_dim", noveltyEvalsPerDimSpin_);
+  setI("population", noveltyPopulationSpin_);
+  setI("k", noveltyKSpin_);
+  setI("permutations", noveltyPermSpin_);
+  setI("bootstrap", noveltyBootSpin_);
+  setI("threads", noveltyThreadsSpin_);
+  setD("alpha", noveltyAlphaSpin_);
+  setD("separation_margin", noveltySepMarginSpin_);
+  setD("performance_margin", noveltyPerfMarginSpin_);
+  setB("null_control", noveltyNullControlChk_);
+  setB("all_pairs", noveltyAllPairsChk_);
+  setB("ablation_variants", noveltyVariantsChk_);
+  setB("use_global_budget", noveltyGlobalBudgetChk_);
+  QStringList feats;
+  bool def = true;
+  for (int i = 0; i < 8; ++i) {
+    const bool on = noveltyFeatureChks_[i] && noveltyFeatureChks_[i]->isChecked();
+    if (on) feats << QString::fromLatin1(kNoveltyFeatureKeys[i]);
+    if (on != (i < 7)) def = false;
+  }
+  cfg_->setValue("novelty", "features", def ? QString("default") : (feats.size() == 8 ? QString("all") : feats.join(',')));
+  if (noveltyRefList_) {
+    QStringList sel;
+    for (int i = 0; i < noveltyRefList_->count(); ++i)
+      if (auto* it = noveltyRefList_->item(i); it && it->isSelected()) sel << it->data(Qt::UserRole).toString();
+    cfg_->setValue("novelty", "references", sel.join(','));
+  }
+}
+
+// Fills the Reference methods list: "rs" (uniform random search, built into
+// the novelty mode) followed by every method of the Methods list. The
+// selection comes from [novelty] references; without one, the default
+// reference set of the mode (rs, de, pso, ga, cmaes, sa).
+void MainWindow::populateNoveltyReferenceList() {
+  if (!noveltyRefList_ || !batchMethodsList_) return;
+  QStringList wanted;
+  if (cfg_) {
+    QString v = cfg_->value("novelty", "references", QString());
+    for (const QChar c : {QChar(';'), QChar('#')}) {
+      const int cut = v.indexOf(c);
+      if (cut >= 0) v = v.left(cut);
+    }
+    for (const QString& x : v.split(',', Qt::SkipEmptyParts)) wanted << x.trimmed().toLower();
+  }
+  if (wanted.isEmpty()) wanted = QStringList{"rs", "de", "pso", "ga", "cmaes", "sa"};
+  QSignalBlocker b(noveltyRefList_);
+  noveltyRefList_->clear();
+  {
+    auto* it = new QListWidgetItem("rs  (uniform random search, built-in)");
+    it->setData(Qt::UserRole, QString("rs"));
+    it->setToolTip("Uniform random search, built into the novelty mode: the 'zero' of search behaviour.");
+    noveltyRefList_->addItem(it);
+  }
+  for (int i = 0; i < batchMethodsList_->count(); ++i) {
+    const QListWidgetItem* src = batchMethodsList_->item(i);
+    if (!src) continue;
+    const QString key = src->data(Qt::UserRole).toString();
+    if (key.isEmpty() || key == "rs") continue;
+    auto* it = new QListWidgetItem(src->text());
+    it->setData(Qt::UserRole, key);
+    it->setToolTip(src->toolTip());
+    noveltyRefList_->addItem(it);
+  }
+  for (int i = 0; i < noveltyRefList_->count(); ++i)
+    if (auto* it = noveltyRefList_->item(i))
+      it->setSelected(wanted.contains(it->data(Qt::UserRole).toString().toLower()));
+}
 
 } // namespace optimsolution_gui

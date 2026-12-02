@@ -74,6 +74,9 @@ struct NNLandscapeArgs {
     // which do need the actual sampled point positions, not just their
     // loss) -- pass --save-x-columns to keep writing them for that use.
     bool   saveXColumns      = false;
+    // Total function-evaluation budget, identical for every optimizer
+    // (0 = old behaviour: --iterations generations, see runNNLandscapeCli()).
+    long long evals          = 0;
 };
 
 [[noreturn]] void usage(const char* argv0) {
@@ -82,13 +85,20 @@ struct NNLandscapeArgs {
         "     [--hidden 16] [--activation relu|tanh|sigmoid] [--optimizer de]\n"
         "     [--iterations 200] [--population 40] [--wbound 5.0] [--seed 42]\n"
         "     [--radii 0.02,0.05,0.1] [--local-samples 0] [--label pilot]\n"
-        "     [--save-x-columns]\n"
+        "     [--save-x-columns] [--evals N]\n"
         "\noptimizer: any name registered in makeMethod() (de, pso, cmaes, jso, sa, lbfgs, bfgs, gd, nm, cg, ncg, adam, ...)\n"
         "--save-x-columns: also write the x1..xD sampled-point coordinates to each\n"
         "  *_features.csv (needed only for py_scripts/extract_ela_features.py's full\n"
         "  pflacco ELA extraction; OFF by default since it can add hundreds of MB to\n"
         "  low GB per run for larger networks, and nothing in this mode's own\n"
-        "  analysis pipeline reads those columns).\n",
+        "  analysis pipeline reads those columns).\n"
+        "--evals N: give EVERY optimizer the same budget of N loss evaluations\n"
+        "  (--iterations is then not a limit). Without it, --iterations limits the\n"
+        "  number of generations/iterations, and since methods spend different\n"
+        "  numbers of evaluations per generation (and some pick their own\n"
+        "  population), the optimizers do not get the same budget. Analytic\n"
+        "  (backpropagation) gradient calls of the local methods are counted\n"
+        "  separately from N.\n",
         argv0);
     std::exit(1);
 }
@@ -129,6 +139,7 @@ NNLandscapeArgs parseArgs(int argc, char** argv) {
         else if (k == "--out-summary")   { a.outSummary = need(i); ++i; }
         else if (k == "--label")         { a.label = need(i); ++i; }
         else if (k == "--save-x-columns") { a.saveXColumns = true; }
+        else if (k == "--evals")         { a.evals = std::stoll(need(i)); ++i; }
         else if (k == "-h" || k == "--help") usage(argv[0]);
         else { std::fprintf(stderr, "Unknown argument: %s\n", k.c_str()); usage(argv[0]); }
     }
@@ -166,7 +177,8 @@ std::string toLowerCopy(const std::string& s) {
 // Their remaining settings come from the [gd]/[lbfgs]/... sections.
 bool isLocalMethod(const std::string& m) {
     return m == "gd" || m == "lbfgs" || m == "bfgs" || m == "nm" ||
-           m == "cg" || m == "ncg"   || m == "adam";
+           m == "cg" || m == "ncg"   || m == "adam" ||
+           m == "mtsls1" || m == "sw" || m == "lbfgsb";
 }
 
 // CSV-escapes a field that may contain a raw comma (e.g. multi-layer
@@ -254,6 +266,14 @@ int runNNLandscapeCli(int argc, char** argv) {
         g.population = std::max(4, args.population);
         g.max_iters  = args.iterations;
         g.max_evals  = (long long)args.iterations * (long long)g.population * 4LL + 10000LL;
+        const bool equalEvals = (args.evals > 0);
+        if (equalEvals) {
+            // Same evaluation budget for every optimizer; iterations unlimited.
+            g.max_evals = args.evals;
+            g.max_iters = std::numeric_limits<int>::max() / 2;
+            std::fprintf(stderr, "[nnlandscape] equal budget: %lld loss evaluations for every optimizer\n",
+                         (long long)args.evals);
+        }
         g.seed_base  = args.seed;
         prob.setMaxEvaluations(g.max_evals);
 
@@ -283,7 +303,9 @@ int runNNLandscapeCli(int argc, char** argv) {
             // defaults (max_iters=500 there) -- so every optimizer in a mode
             // 7 batch runs under the same nominal budget and is directly
             // comparable, with nothing left for the paper to have to caveat.
-            auto res = runLocalSearch(optLower, &prob, rng, x0, args.iterations, g.max_evals);
+            auto res = runLocalSearch(optLower, &prob, rng, x0,
+                                      equalEvals ? std::numeric_limits<int>::max() / 2 : args.iterations,
+                                      g.max_evals);
             xbest_result = std::move(res.first);
             fbest_result = res.second;
             evalsUsed = prob.calls();

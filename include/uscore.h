@@ -71,6 +71,10 @@ struct TrialOutcome {
 // with finalBestF = +inf.
 TrialOutcome resolveTrial(const std::vector<EvalPoint>& trace, double target, double tol);
 
+// FALLBACK target, used by the GUI only for problems WITHOUT a known
+// optimum (or older runs whose summary CSV has no f_star column); otherwise
+// the target is f* with tolerance success_tol, read from the summary CSVs
+// (see computeAndWriteUScoreReport() in gui/MainWindow_BatchStats.cpp).
 // Given the final best_f achieved by every run of every algorithm being
 // compared on ONE problem, derives a shared target (the best value found
 // by ANY algorithm's ANY run on that problem) and an absolute tolerance

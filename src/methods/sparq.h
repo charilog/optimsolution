@@ -13,9 +13,9 @@
 namespace optimsolution {
 
 // ============================================================================
-// SPARQ -- rebuilt directly from the CURRENT production arq3 (including the
-// elite-polish / rejuvenation / CR-sorting upgrades), so it starts from
-// exact parity with arq3 rather than an outdated pre-upgrade snapshot.
+// SPARQ -- rebuilt from ARQ3, its development predecessor (not part of the framework), including the
+// elite-polish / rejuvenation / CR-sorting upgrades, so it starts from
+// exact parity with that version rather than an outdated pre-upgrade snapshot.
 //
 // Core additions over ARQ2:
 //  (1) NLPSR : non-linear population size reduction (LSHADE/NL-SHADE style)

@@ -20,8 +20,12 @@ namespace optimsolution {
  *   g4 = x3 - 240
  *
  * Domain: 0<=x0<=99, 0<=x1<=99, 10<=x2<=200, 10<=x3<=200.
- * Known best (literature): f* ~= 6059.71 at
- *   x* ~= (0.8125, 0.4375, 42.0984, 176.6366).
+ * Known optimum of this continuous relaxation: f* = 5885.3327736 at
+ *   x* ~= (0.7781686, 0.3846492, 40.3196187, 200).
+ * (6059.71 at (0.8125, 0.4375, 42.0984, 176.6366) is the optimum of the
+ * discrete classic version, not of this one.)
+ * Note: the constraints enter as a quadratic penalty, so points that violate
+ * them very slightly can score a little below f*.
  */
 class PressureVessel : public Problem {
 public:
@@ -30,9 +34,12 @@ public:
 
 protected:
     double evaluate_core(const Vec& x) override;  // penalized objective
+    bool   hasConstraints() const override { return true; }
+    double constraintViolation(const Vec& x) override;  // 0 = feasible
     void   gradient_core(const Vec& x, Vec& g) override; // numeric forward diffs
 
 private:
+    double evaluateParts(const Vec& x, double& maxViol) const;  // objective + violation
     double w_pen_;
 
     static inline double clampd(double v, double lo, double hi) {

@@ -1,7 +1,9 @@
 #include "lmmaes.h"
 #include <numeric>
+#include "init.h"
 #include <algorithm>
 #include <limits>
+#include <cmath>
 
 namespace optimsolution {
 
@@ -117,6 +119,17 @@ void LMMAES::init() {
             y_[j] = 0.0;
         }
     }
+    // BUGFIX (centre bias): the mean y used to start at the CENTRE of the
+    // box, where many classical benchmarks (sphere, rastrigin, ackley, ...)
+    // have their optimum. It is now one point drawn with the [init] options
+    // (a different start for every run seed), like the other methods'
+    // initial population.
+    {
+        Initializer initSampler;
+        initSampler.configure(initopt_);
+        auto X0 = initSampler.samplePopulation(*prob_, rng_, 1);
+        if (!X0.empty() && (int)X0[0].size() == D) y_ = X0[0];
+    }
     avg_range = (counted > 0) ? (avg_range / counted) : 10.0;
     sigma_ = sigma0_ * avg_range;
 
@@ -195,6 +208,18 @@ void LMMAES::one_iteration() {
         F_[i] = safeEval(x);
     }
 
+    // BUGFIX (numerical safeguard, found by the integrity audit): after the
+    // search converged to the precision of the mean y, sigma kept shrinking
+    // below one unit in the last place of y; the repaired step
+    // d = (x - y)/sigma became a multiple of ulp(y)/sigma, p_sigma exploded,
+    // sigma overflowed to inf, the samples became NaN and ensureBounds() put
+    // them at the CENTRE of the box. The state before the update is kept and
+    // restored when the update produces an invalid model; a valid update is
+    // never changed.
+    const Vec y_save = y_, ps_save = p_sigma_;
+    const std::vector<Vec> m_save = m_;
+    const double sigma_save = sigma_;
+
     // --- selection: best mu_ offspring by fitness ---
     std::vector<int> order(lambda_);
     std::iota(order.begin(), order.end(), 0);
@@ -239,6 +264,13 @@ void LMMAES::one_iteration() {
     double ps_norm_sq = 0.0;
     for (double v : p_sigma_) ps_norm_sq += v * v;
     sigma_ *= std::exp((c_sigma_ / 2.0) * (ps_norm_sq / (double)D - 1.0));
+    {
+        bool ok = std::isfinite(sigma_) && sigma_ > 0.0;
+        for (int k = 0; ok && k < D; ++k) ok = std::isfinite(y_[k]) && std::isfinite(p_sigma_[k]);
+        for (int j = 0; ok && j < m_dirs_; ++j)
+            for (int k = 0; ok && k < D; ++k) ok = std::isfinite(m_[j][k]);
+        if (!ok) { y_ = y_save; p_sigma_ = ps_save; m_ = m_save; sigma_ = sigma_save; }
+    }
 
     ++t_;
 

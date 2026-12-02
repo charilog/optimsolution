@@ -5,9 +5,11 @@
 #include "factory.h"
 #include "optimizer.h"
 #include "utils.h"
+#include "success.h"
 #include <fstream>
 #include <sstream>
 #include <iomanip>
+#include <cmath>
 #include <algorithm>
 #include <numeric>
 #include <cctype>
@@ -49,6 +51,22 @@ namespace optimsolution
             acc += d * d;
         }
         return std::sqrt(acc / (double)(v.size() - 1));
+    }
+
+    // Parameter value as text for MethodConfig: shortest exact form
+    // (std::to_string used "%f", so e.g. 5e-7 became "0.000000").
+    // Integer values are written without decimals so that integer and
+    // boolean parameters (e.g. "1", "0") are read correctly.
+    static std::string paramValueStr(double v)
+    {
+        if (std::isfinite(v) && v == std::floor(v) && std::fabs(v) < 1e15) {
+            std::ostringstream s; s << (long long)v; return s.str();
+        }
+        std::ostringstream s; s << std::setprecision(17) << v; return s.str();
+    }
+    static std::string numStr(double v)
+    {
+        std::ostringstream s; s << std::setprecision(12) << v; return s.str();
     }
 
     // Helper to enumerate the cartesian grid of parameter values
@@ -108,9 +126,46 @@ namespace optimsolution
             return 1;
         }
 
-        // Build parameter combinations
+        // Build parameter combinations.
+        //   grid           : every combination of the listed values;
+        //   one-at-a-time  : (also "oat") one parameter varies over its
+        //                    values while the others stay at their baseline
+        //                    -- the value in the method's own section, or
+        //                    the first listed value when the section does
+        //                    not set it. (This mode used to be documented
+        //                    but silently ran the grid.)
         std::vector<std::unordered_map<std::string, double>> combos;
-        enumerate_grid(cfg.sens.params, cfg.sens.values, combos);
+        const std::string smode = to_lower_copy(cfg.sens.mode);
+        if (smode == "one-at-a-time" || smode == "oat" || smode == "one_at_a_time")
+        {
+            std::unordered_map<std::string, double> base;
+            for (const auto &p : cfg.sens.params)
+            {
+                auto it = cfg.sens.values.find(p);
+                if (it == cfg.sens.values.end() || it->second.empty()) continue;
+                base[p] = cfg.methodKV.getDbl(p, it->second.front());
+            }
+            combos.push_back(base);                       // the baseline itself
+            for (const auto &p : cfg.sens.params)
+            {
+                auto it = cfg.sens.values.find(p);
+                if (it == cfg.sens.values.end()) continue;
+                for (double v : it->second)
+                {
+                    if (v == base[p]) continue;          // already the baseline
+                    auto c = base;
+                    c[p] = v;
+                    combos.push_back(std::move(c));
+                }
+            }
+        }
+        else
+        {
+            if (smode != "grid")
+                std::cerr << "[sensitivity] note: unknown mode '" << cfg.sens.mode
+                          << "' (grid | one-at-a-time); running the full grid.\n";
+            enumerate_grid(cfg.sens.params, cfg.sens.values, combos);
+        }
         if (combos.empty())
         {
             std::cerr << "[sensitivity] No valid combinations.\n";
@@ -122,6 +177,48 @@ namespace optimsolution
         {
             std::cerr << "[sensitivity] Cannot open output CSV: " << cfg.sens.output_csv << "\n";
             return 3;
+        }
+
+        // Success criterion (known f* + success_tol), the same as in the
+        // single-run mode; see include/success.h.
+        SuccessCriterion succ;
+        {
+            auto p0 = makeProblem(problem);
+            if (p0) { p0->init(dim); succ = makeSuccessCriterion(*p0, cfg.g.success_tol); }
+        }
+        // End-of-run refinement exactly as in the single-run mode (it used to
+        // be skipped here, so the same settings gave different results).
+        bool        eff_end_refine = false;
+        std::string eff_end_method;
+        effectiveEndLocal(cfg, eff_end_refine, eff_end_method);
+
+        // Warn about swept parameters the method never reads (a typo, or a
+        // key of another method): such a sweep silently produced identical
+        // rows. Detected by recording the keys configure() asks for. The
+        // local methods read their settings through the local-search
+        // section instead, so they are not checked.
+        {
+            static const char* kLocal[] = {"gd","lbfgs","bfgs","nm","cg","ncg","adam","mtsls1","sw","lbfgsb"};
+            bool isLocal = false;
+            for (const char* l : kLocal) if (to_lower_copy(method) == l) isLocal = true;
+            auto p0 = makeProblem(problem);
+            auto o0 = makeMethod(method);
+            if (!isLocal && p0 && o0) {
+                p0->init(dim);
+                std::unordered_set<std::string> keys;
+                MethodConfig traced = cfg.methodKV;
+                traced.accessed = &keys;
+                o0->setProblem(p0.get());
+                o0->setGeneralOptions(cfg.g);
+                o0->setEndLocalFromGlobal(eff_end_refine, eff_end_method);
+                o0->configure(traced);
+                for (const auto& prm : cfg.sens.params) {
+                    if (!keys.count(to_lower_copy(prm))) {
+                        std::cerr << "[sensitivity] warning: method '" << method << "' does not read parameter '"
+                                  << prm << "' -- its values will not change the results.\n";
+                    }
+                }
+            }
         }
 
         // CSV header
@@ -141,7 +238,7 @@ namespace optimsolution
             {
                 const std::string k_l = to_lower_copy(kv.first);
                 const std::string k_u = to_upper_copy(kv.first);
-                const std::string val = std::to_string(kv.second);
+                const std::string val = paramValueStr(kv.second);
 
                 
                 methodKV.kv[kv.first] = val; // (lower names)
@@ -152,6 +249,8 @@ namespace optimsolution
             const int RUNS = cfg.g.runs;
             std::vector<double> best_vals((size_t)RUNS, 0.0);
             std::vector<double> eval_counts((size_t)RUNS, 0.0);
+            std::vector<double> hit_counts((size_t)RUNS, -1.0);
+            std::vector<double> viol((size_t)RUNS, 0.0);
             int success = 0;
 
             int effective_pop = -1;
@@ -175,18 +274,21 @@ namespace optimsolution
                 opt->setGeneralOptions(cfg.g);
                 opt->setTermination(cfg.t);
                 opt->setInitOptions(cfg.init);
+                opt->setEndLocalFromGlobal(eff_end_refine, eff_end_method);
                 opt->configure(methodKV);
+                opt->setSuccessTarget(succ.defined, succ.target);
                 // In parallel mode each run writes its progress lines into a
                 // private discarded buffer so console output cannot interleave;
                 // serial mode keeps the historical live output on stdout.
                 if (sink) opt->setOutputStream(sink);
 
-                if (r == 0) effective_pop = opt->population();
-
                 auto res = opt->run();
+                if (r == 0) effective_pop = opt->initialPopulation();
                 best_vals[(size_t)r]   = res.fbest;
                 eval_counts[(size_t)r] = (double)res.evals;
-                return (res.fbest <= cfg.g.success_tol) ? -1 : 0; // -1 marks success
+                hit_counts[(size_t)r]  = (double)res.hitEvals;
+                viol[(size_t)r] = (prob->hasConstraints() && !res.xbest.empty()) ? prob->constraintViolation(res.xbest) : 0.0;
+                return succ.isSuccess(res.fbest, viol[(size_t)r]) ? -1 : 0; // -1 marks success
             };
 
 #ifdef OPTIM_HAVE_OPENMP
@@ -240,7 +342,9 @@ namespace optimsolution
             double min_f = best_vals.empty() ? 0.0 : *std::min_element(best_vals.begin(), best_vals.end());
             double m_e = meanv(eval_counts);
             double sd_e = stdevv(eval_counts);
-            double succ_rate = 100.0 * (double)success / (double)RUNS;
+            const double succ_rate = computeSuccessStats(succ, best_vals, eval_counts, hit_counts, viol).ratePct;
+            (void)success; // same count as computeSuccessStats(); kept for the serial/parallel bookkeeping
+            (void)effective_pop;
 
             // Console row
             std::ostringstream tag;
@@ -250,29 +354,37 @@ namespace optimsolution
                 auto it = comb.find(p);
                 if (!first)
                     tag << ", ";
-                tag << p << "=" << (it == comb.end() ? 0.0 : it->second);
+                tag << p << "=" << numStr(it == comb.end() ? 0.0 : it->second);
                 first = false;
             }
+            // BUGFIX: "std::fixed" used to stick to std::cout / the CSV after
+            // the first row, so from the second row on every small value
+            // (mean_f, min_f, parameter values below 1e-3, ...) was written
+            // as 0.0000000000. Numbers are now formatted without touching
+            // the stream state.
+            std::ostringstream sr;
+            if (succ.defined) sr << std::fixed << std::setprecision(1) << succ_rate << "%";
+            else sr << "n/a";
             std::cout << "  [" << tag.str() << "]  "
-                      << "mean=" << std::setprecision(10) << m_f
-                      << "  min=" << min_f
+                      << "mean=" << numStr(m_f)
+                      << "  min=" << numStr(min_f)
                       << "  evals=" << (long long)m_e
-                      << "  succ=" << std::fixed << std::setprecision(1) << succ_rate << "%\n";
+                      << "  succ=" << sr.str() << "\n";
 
             // CSV row
             ofs << method << "," << problem << "," << dim;
             for (const auto &p : cfg.sens.params)
             {
                 auto it = comb.find(p);
-                ofs << "," << (it == comb.end() ? 0.0 : it->second);
+                ofs << "," << numStr(it == comb.end() ? 0.0 : it->second);
             }
             ofs << "," << RUNS
-                << "," << std::setprecision(10) << m_f
-                << "," << sd_f
-                << "," << min_f
-                << "," << m_e
-                << "," << sd_e
-                << "," << std::fixed << std::setprecision(3) << succ_rate
+                << "," << numStr(m_f)
+                << "," << numStr(sd_f)
+                << "," << numStr(min_f)
+                << "," << numStr(m_e)
+                << "," << numStr(sd_e)
+                << "," << (succ.defined ? numStr(succ_rate) : std::string())
                 << "\n";
         }
 

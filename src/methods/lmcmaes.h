@@ -70,17 +70,17 @@ private:
 
     // Ainvz(): x = A^{-1} * z     (Algorithm 4, Loshchilov 2014)
     // Same iteration order as Az (oldest→newest).
-    Vec ainvz(const Vec& z) const;
+    Vec ainvz(const Vec& v, int i) const;
 
     // UpdateSet(): direction vector slot selection  (Algorithm 5).
     // Returns slot index (jcur) to overwrite; updates j_[] and l_[].
     // Also increments n_stored_ when a new slot is first filled.
-    int  updateSet(int t);
+    int  updateSet(int t);          // returns i_min (first vector to recompute)
 
     // PSR sigma adaptation (Section 3.3, Loshchilov 2014).
     //   actual_sampled: how many individuals were actually evaluated this
     //   iteration (may be < lambda_ when budget is exhausted mid-loop).
-    void updateSigmaPSR(int actual_sampled);
+    void updateSigmaPSR();
 
 private:
     // --- configuration ---
@@ -96,6 +96,9 @@ private:
 
     // number of direction vectors (default = lambda after init)
     int    m_vec_{0};
+    double c_c_cfg_{-1.0};   // <=0: 1/m (Loshchilov 2014)
+    int    nsteps_cfg_{-1};  // <=0: m
+    bool   mirrored_{true};  // mirrored sampling (Loshchilov 2014)
     int    nsteps_{0};     // max temporal gap between consecutive vectors (= m_vec_)
 
     // in-run / final local search

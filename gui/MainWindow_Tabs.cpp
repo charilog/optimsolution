@@ -19,6 +19,22 @@ void MainWindow::loadFactoryLists() {
     for (const auto& s : optimsolution::listMethodNames()) {
       methods << QString::fromStdString(s);
     }
+    // Integrity audit "Ablation variants" ticked: the variants (<m>_ti) are
+    // offered in every method list too, so that they can be
+    // compared with their originals in Batch run as well.
+    // The Novelty "Ablation variants" box ([novelty] ablation_variants) does
+    // the same, so that a variant can be tested against its original.
+    if (cfg_ && cfg_->isLoaded()) {
+      auto flagOn = [this](const char* section) {
+        QString v = cfg_->value(section, "ablation_variants", "0");
+        const int cut = v.indexOf(';');
+        if (cut >= 0) v = v.left(cut);
+        v = v.trimmed().toLower();
+        return v == "1" || v == "true" || v == "yes" || v == "on";
+      };
+      if (flagOn("audit") || flagOn("novelty"))
+        for (const auto& s : optimsolution::listAblationVariantNames()) methods << QString::fromStdString(s);
+    }
     for (const auto& s : optimsolution::listProblemNames()) {
       problems << QString::fromStdString(s);
     }
@@ -407,14 +423,23 @@ void MainWindow::updateDimUiForProblem(const QString& problem) {
 
 QString MainWindow::cliPath() const {
   // Prefer CLI next to GUI (post-build copy), else in the same build tree.
+  // BUGFIX (Linux): only "optimsolution.exe" was looked for, so on Linux
+  // (executable without extension) the GUI never found the CLI and every
+  // run stopped with "optimsolution executable was not found".
   QString dir = QDir(QCoreApplication::applicationDirPath()).absolutePath();
-  QString candidate = QDir(dir).filePath("optimsolution.exe");
-  if (QFileInfo::exists(candidate)) return candidate;
+  for (const char* name : {"optimsolution.exe", "optimsolution"}) {
+    const QString candidate = QDir(dir).filePath(QString::fromLatin1(name));
+    const QFileInfo fi(candidate);
+    if (fi.exists() && fi.isFile() && fi.isExecutable()) return candidate;
+  }
 
   // fallback: try build folder relative
   QString root = projectRoot_;
-  QString cand2 = QDir(root).filePath("build/Debug/optimsolution.exe");
-  if (QFileInfo::exists(cand2)) return cand2;
+  for (const char* rel : {"build/Debug/optimsolution.exe", "build/optimsolution"}) {
+    const QString cand2 = QDir(root).filePath(QString::fromLatin1(rel));
+    const QFileInfo fi(cand2);
+    if (fi.exists() && fi.isFile() && fi.isExecutable()) return cand2;
+  }
   return QString();
 }
 
@@ -500,6 +525,8 @@ int MainWindow::createOutputRunTab(const QString& methodShort, const QString& pr
   const int runMode = (runModeBox_ ? runModeBox_->currentData().toInt() : 0);
   const bool isBatchUi = (runMode == 1);
   const bool isPortfolioUi = (runMode == 7);
+  const bool isAuditUi = (runMode == 8);
+  const bool isNoveltyUi = (runMode == 9);
   const bool isSensitivityUi = (runMode == 2 || runMode == 3);
   // "Sensitivity analysis of method parameters" (Run mode combo entry #3,
   // data value 2): tabs/exports here are named "<problem>_<dimension>".
@@ -795,8 +822,8 @@ int MainWindow::createOutputRunTab(const QString& methodShort, const QString& pr
     wMetricCombo = new QComboBox(wControlsPanel);
     wMetricCombo->addItem("best_f (best of runs)",         int(BatchMetricMode::BestFinalBestF));
     wMetricCombo->addItem("best_f (mean of runs)",         int(BatchMetricMode::MeanFinalBestF));
-    wMetricCombo->addItem("Iteration of best_f",           int(BatchMetricMode::IterationAtBest));
-    wMetricCombo->addItem("Function evals of best_f",      int(BatchMetricMode::EvalsAtBest));
+    wMetricCombo->addItem("Iterations to reach f*",        int(BatchMetricMode::IterationAtBest));
+    wMetricCombo->addItem("Function evals to reach f*",    int(BatchMetricMode::EvalsAtBest));
     wMetricCombo->setCurrentIndex(0);
 
     // Aggregate combo (PRIMARY — bound to batchAggCombo_ via bundle).
@@ -924,8 +951,8 @@ int MainWindow::createOutputRunTab(const QString& methodShort, const QString& pr
     fMetricCombo = new QComboBox(fControlsPanel);
     fMetricCombo->addItem("best_f (best of runs)",         int(BatchMetricMode::BestFinalBestF));
     fMetricCombo->addItem("best_f (mean of runs)",         int(BatchMetricMode::MeanFinalBestF));
-    fMetricCombo->addItem("Iteration of best_f",           int(BatchMetricMode::IterationAtBest));
-    fMetricCombo->addItem("Function evals of best_f",      int(BatchMetricMode::EvalsAtBest));
+    fMetricCombo->addItem("Iterations to reach f*",        int(BatchMetricMode::IterationAtBest));
+    fMetricCombo->addItem("Function evals to reach f*",    int(BatchMetricMode::EvalsAtBest));
     fMetricCombo->setCurrentIndex(0);
 
     // Aggregate combo (SECONDARY — synced with wAggCombo).
@@ -1508,6 +1535,24 @@ exportDistBtn->setToolTip("Export the distribution plot (PNG, 300 DPI).");
   QWidget*      portfolioFriedmanPlot  = nullptr;
   QComboBox*    portfolioMetricCombo   = nullptr;
   QComboBox*    portfolioMetricCombo2  = nullptr;
+
+  // Populated only when isAuditUi (Integrity audit, run mode 8).
+  QLabel*       auditInfoLbl         = nullptr;
+  QTableWidget* auditSummaryTable    = nullptr;
+  QTableWidget* auditCenterTable     = nullptr;
+  QTableWidget* auditStructuralTable = nullptr;
+  QTableWidget* auditIntegrityTable  = nullptr;
+  QTableWidget* auditBehaviourTable  = nullptr;
+  QTableWidget* auditClustersTable   = nullptr;
+  // Populated only when isNoveltyUi (Novelty / equivalence, run mode 9).
+  QLabel*       noveltyInfoLbl         = nullptr;
+  QTableWidget* noveltyReportTable     = nullptr;
+  QTableWidget* noveltyPairsTable      = nullptr;
+  QTableWidget* noveltyProfileTable    = nullptr;
+  QTableWidget* noveltyDistanceTable   = nullptr;
+  QTableWidget* noveltySeparationTable = nullptr;
+  QTableWidget* noveltyClustersTable   = nullptr;
+  QTableWidget* noveltyClassesTable    = nullptr;
   QTableWidget* portfolioAggregateTable = nullptr;
 
   if (isSensitivityUi) {
@@ -1988,6 +2033,149 @@ exportDistBtn->setToolTip("Export the distribution plot (PNG, 300 DPI).");
 
     inner->addTab(logTab, "Run Log");
 
+  } else if (isAuditUi) {
+    // Integrity audit (run mode 8): the convergence/distribution/landscape
+    // views do not apply (no *_convergence.csv); one table per audit CSV
+    // instead, filled by tryLoadAuditForTab() when the process finishes.
+    convTab->hide();
+    distTab->hide();
+    if (landscapeTab) landscapeTab->hide();
+    const QString exportStem = sanitizeExportFileStem(title);
+    auto makeAuditTableTab = [&](const QString& tabTitle, const QString& exportSuffix,
+                                 QLabel** outLabel, const QString& labelText) -> QTableWidget* {
+      auto* tab = new QWidget(inner);
+      auto* lay = new QVBoxLayout(tab);
+      lay->setContentsMargins(6, 6, 6, 6);
+      if (!labelText.isEmpty()) {
+        auto* lbl = new QLabel(labelText, tab);
+        lbl->setWordWrap(true);
+        lay->addWidget(lbl);
+        if (outLabel) *outLabel = lbl;
+      }
+      auto* table = new QTableWidget(tab);
+      table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+      table->setSelectionBehavior(QAbstractItemView::SelectRows);
+      table->setAlternatingRowColors(true);
+      table->setSortingEnabled(false);
+      lay->addWidget(table, 1);
+      auto* row = new QHBoxLayout();
+      auto* btn = new QPushButton("Export table...", tab);
+      btn->setIcon(style()->standardIcon(QStyle::SP_DialogSaveButton));
+      btn->setIconSize(QSize(18, 18));
+      row->addWidget(btn);
+      row->addStretch(1);
+      lay->addLayout(row);
+      connect(btn, &QPushButton::clicked, this, [this, table, tabTitle, exportStem, exportSuffix]() {
+        exportTableWidgetToXlsxOrCsv(table, QString("Export %1").arg(tabTitle.toLower()),
+                                      QDir::homePath() + "/" + exportStem + exportSuffix);
+      });
+      inner->addTab(tab, tabTitle);
+      return table;
+    };
+    auditSummaryTable = makeAuditTableTab(
+      "Audit summary", "_audit_report.xlsx", &auditInfoLbl,
+      "Results will appear here once the audit finishes.");
+    auditCenterTable = makeAuditTableTab(
+      "Centre bias", "_center_bias.xlsx", nullptr,
+      "Median error on the unshifted function (optimum at the centre of the box) and on randomly shifted "
+      "copies. log10_ratio = log10(median shifted / median unshifted); flag = ratio >= 2 (100x) and one-sided "
+      "Mann-Whitney p < 0.01. Errors below 1e-8 count as 1e-8.");
+    auditStructuralTable = makeAuditTableTab(
+      "Structural bias", "_structural_bias.xlsx", nullptr,
+      "Final points on f0 (uniform random values): an unbiased method leaves them uniform in [0,1]^D. "
+      "dims_rejected = coordinates whose KS test rejects uniformity (Holm, alpha 0.01); "
+      "mean_abs_dev_from_centre is 0.25 for uniform points (smaller: pull to the centre, larger: pull to the "
+      "bounds), tested across runs (centre_distance_p).");
+    auditIntegrityTable = makeAuditTableTab(
+      "Integrity (per run)", "_integrity.xlsx", nullptr,
+      "true_evals: every evaluation counted by the audit (finite-difference gradients and end-of-run refinement "
+      "included); reported_evals / result_evals: what the run reports. hidden_evals > 0 means evaluations that "
+      "the reported count does not show. f_reevaluated is f(x) of the returned x on a fresh problem.");
+    auditBehaviourTable = makeAuditTableTab(
+      "Behaviour distance", "_behaviour_distance.xlsx", nullptr,
+      "Distance between the behavioural fingerprints of the methods (standardized features: diversity, step "
+      "length, distance to the best point, improvement rate, closeness to the bounds, in 10 budget windows). "
+      "Small distance = the methods search the same way, whatever their names.");
+    auditClustersTable = makeAuditTableTab(
+      "Behaviour clusters", "_behaviour_clusters.xlsx", nullptr,
+      "Average-linkage clustering of the fingerprints: merge order and distance; the last row is the tree in "
+      "Newick format.");
+    inner->addTab(logTab, "Run Log");
+
+  } else if (isNoveltyUi) {
+    // Novelty / equivalence (run mode 9): no convergence / distribution /
+    // landscape views (no *_convergence.csv); one table per novelty CSV,
+    // filled by tryLoadNoveltyForTab() when the process finishes.
+    convTab->hide();
+    distTab->hide();
+    if (landscapeTab) landscapeTab->hide();
+    const QString exportStem = sanitizeExportFileStem(title);
+    auto makeNoveltyTableTab = [&](const QString& tabTitle, const QString& exportSuffix,
+                                   QLabel** outLabel, const QString& labelText) -> QTableWidget* {
+      auto* tab = new QWidget(inner);
+      auto* lay = new QVBoxLayout(tab);
+      lay->setContentsMargins(6, 6, 6, 6);
+      if (!labelText.isEmpty()) {
+        auto* lbl = new QLabel(labelText, tab);
+        lbl->setWordWrap(true);
+        lay->addWidget(lbl);
+        if (outLabel) *outLabel = lbl;
+      }
+      auto* table = new QTableWidget(tab);
+      table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+      table->setSelectionBehavior(QAbstractItemView::SelectRows);
+      table->setAlternatingRowColors(true);
+      table->setSortingEnabled(false);
+      lay->addWidget(table, 1);
+      auto* row = new QHBoxLayout();
+      auto* btn = new QPushButton("Export table...", tab);
+      btn->setIcon(style()->standardIcon(QStyle::SP_DialogSaveButton));
+      btn->setIconSize(QSize(18, 18));
+      row->addWidget(btn);
+      row->addStretch(1);
+      lay->addLayout(row);
+      connect(btn, &QPushButton::clicked, this, [this, table, tabTitle, exportStem, exportSuffix]() {
+        exportTableWidgetToXlsxOrCsv(table, QString("Export %1").arg(tabTitle.toLower()),
+                                      QDir::homePath() + "/" + exportStem + exportSuffix);
+      });
+      inner->addTab(tab, tabTitle);
+      return table;
+    };
+    noveltyReportTable = makeNoveltyTableTab(
+      "Verdicts", "_report.xlsx", &noveltyInfoLbl,
+      "Results will appear here once the novelty test finishes.");
+    noveltyPairsTable = makeNoveltyTableTab(
+      "Pairs", "_pairs.xlsx", nullptr,
+      "One row per pair of methods and problem, plus one 'pooled' row per pair (bold). same_share S = share of a "
+      "run's k nearest runs (z-scored fingerprint) that come from its own method; separation = 2S - 1 (0 = "
+      "indistinguishable, 1 = every run told apart); separation_upper = bootstrap upper bound (equivalence needs "
+      "it below the margin); p_permutation / q_holm = difference test. A_final = P(error_a < error_b) with its "
+      "Brunner-Munzel and TOST p-values; energy_H = graded distance (0 = same behaviour).");
+    noveltyProfileTable = makeNoveltyTableTab(
+      "Feature profile", "_feature_profile.xlsx", nullptr,
+      "Energy distance H of every fingerprint feature alone (its 10 budget windows), per pair and problem: WHAT "
+      "makes two methods different. The column main_differences of the Verdicts tab lists the top 3 against the "
+      "nearest reference.");
+    noveltyDistanceTable = makeNoveltyTableTab(
+      "Distance matrix", "_distance_matrix.xlsx", nullptr,
+      "Energy coefficient H between every two methods, averaged over the problems (0 = the same distribution of "
+      "runs, towards 1 = far apart). Graded: it ranks methods that the k-NN test separates completely. Darker = "
+      "farther. Requires 'All pairs'.");
+    noveltySeparationTable = makeNoveltyTableTab(
+      "Separation matrix", "_separation_matrix.xlsx", nullptr,
+      "Pooled k-NN separation (what the tests use) between every two methods. Real methods are usually separated "
+      "completely (~1); see the Distance matrix to rank them. Requires 'All pairs'.");
+    noveltyClustersTable = makeNoveltyTableTab(
+      "Clusters", "_clusters.xlsx", nullptr,
+      "Average-linkage clustering on the energy distance H: merge order and distance; the last row is the tree in "
+      "Newick format. Requires 'All pairs'.");
+    noveltyClassesTable = makeNoveltyTableTab(
+      "Equivalence classes", "_classes.xlsx", nullptr,
+      "Groups of methods linked by behaviour-equivalent pairs. Equivalence within a margin is not transitive: "
+      "all_pairs_equivalent = 1 only when every pair inside the group is equivalent. Empty when no pair is "
+      "equivalent. Requires 'All pairs'.");
+    inner->addTab(logTab, "Run Log");
+
   } else {
     // Single run / Batch job: Convergence + Final Distribution + [Landscape] + log
     inner->addTab(convTab,  "Convergence");
@@ -2062,6 +2250,25 @@ exportDistBtn->setToolTip("Export the distribution plot (PNG, 300 DPI).");
   run.portfolioMetricCombo = portfolioMetricCombo;
   run.portfolioMetricCombo2 = portfolioMetricCombo2;
   run.portfolioLoaded = false;
+  run.isAuditRun = isAuditUi;
+  run.auditInfoLbl = auditInfoLbl;
+  run.auditSummaryTable = auditSummaryTable;
+  run.auditCenterTable = auditCenterTable;
+  run.auditStructuralTable = auditStructuralTable;
+  run.auditIntegrityTable = auditIntegrityTable;
+  run.auditBehaviourTable = auditBehaviourTable;
+  run.auditClustersTable = auditClustersTable;
+  run.auditLoaded = false;
+  run.isNoveltyRun = isNoveltyUi;
+  run.noveltyInfoLbl = noveltyInfoLbl;
+  run.noveltyReportTable = noveltyReportTable;
+  run.noveltyPairsTable = noveltyPairsTable;
+  run.noveltyProfileTable = noveltyProfileTable;
+  run.noveltyDistanceTable = noveltyDistanceTable;
+  run.noveltySeparationTable = noveltySeparationTable;
+  run.noveltyClustersTable = noveltyClustersTable;
+  run.noveltyClassesTable = noveltyClassesTable;
+  run.noveltyLoaded = false;
   outputRuns_.push_back(std::move(run));
 
   return tabIndex;
@@ -2590,7 +2797,7 @@ void MainWindow::onOutputTabChanged(int index) {
                 if (sel && !firstSelected) firstSelected = it;
               }
             }
-            if (firstSelected) list->setCurrentItem(firstSelected);
+            if (firstSelected) list->setCurrentItem(firstSelected, QItemSelectionModel::NoUpdate);
           };
 
           if (!snap.methods.isEmpty()) restoreBatchListSelection(batchMethodsList_, snap.methods);
@@ -2927,6 +3134,225 @@ void MainWindow::tryLoadPortfolioForTab(int index) {
   rebuildPortfolioPlotsForTab(index);
 }
 
+// Fills the tables of an Integrity audit output tab from the CSV files that
+// "--audit --out-prefix <prefix>" wrote into the run's working directory,
+// marks the flagged cells of the summary, and writes a one-paragraph verdict.
+void MainWindow::tryLoadAuditForTab(int index) {
+  auto* tab = outputTab(index);
+  if (!tab || !tab->isAuditRun) return;
+  tab->auditLoaded = false;
+  if (tab->runtimeWorkingDir.isEmpty() || tab->auditOutPrefix.isEmpty()) {
+    if (tab->auditInfoLbl) tab->auditInfoLbl->setText("Results will appear here once the audit finishes.");
+    return;
+  }
+  const QDir wd(tab->runtimeWorkingDir);
+  auto pathFor = [&](const char* suffix) { return wd.filePath(tab->auditOutPrefix + QString::fromLatin1(suffix)); };
+
+  const int nSummary = loadCsvIntoTableWidget(tab->auditSummaryTable, pathFor("_audit_report.csv"));
+  loadCsvIntoTableWidget(tab->auditCenterTable, pathFor("_center_bias_tests.csv"));
+  loadCsvIntoTableWidget(tab->auditStructuralTable, pathFor("_structural_bias_tests.csv"));
+  loadCsvIntoTableWidget(tab->auditIntegrityTable, pathFor("_integrity.csv"));
+  loadCsvIntoTableWidget(tab->auditBehaviourTable, pathFor("_behaviour_distance.csv"));
+  loadCsvIntoTableWidget(tab->auditClustersTable, pathFor("_behaviour_clusters.csv"));
+
+  if (nSummary < 0) {
+    if (tab->auditInfoLbl)
+      tab->auditInfoLbl->setText(QString("No results file found.\nExpected files starting with:\n  %1\n"
+                                         "(the audit may have exited early -- check the Run Log tab)")
+                                   .arg(wd.filePath(tab->auditOutPrefix)));
+    return;
+  }
+
+  // Mark flagged cells (value 1 in a verdict column) and count them.
+  QTableWidget* t = tab->auditSummaryTable;
+  struct Verdict { const char* column; const char* text; int count; };
+  Verdict verdicts[] = {
+    {"center_bias", "centre bias", 0},
+    {"structural_bias", "structural bias", 0},
+    {"budget_violation", "over budget", 0},
+    {"out_of_box_evals", "evaluations outside the box", 0},
+    {"result_inconsistent", "inconsistent reported result", 0},
+    {"not_reproducible", "not reproducible", 0}};
+  int hiddenCol = -1, flagsCol = -1;
+  for (int c = 0; c < t->columnCount(); ++c) {
+    const QString h = t->horizontalHeaderItem(c) ? t->horizontalHeaderItem(c)->text() : QString();
+    if (h == "hidden_evals") hiddenCol = c;
+    if (h == "flags") flagsCol = c;
+  }
+  int hiddenCount = 0, clean = 0;
+  const QColor bad(220, 70, 60, 110);
+  for (int r = 0; r < t->rowCount(); ++r) {
+    for (int c = 0; c < t->columnCount(); ++c) {
+      const QString h = t->horizontalHeaderItem(c) ? t->horizontalHeaderItem(c)->text() : QString();
+      QTableWidgetItem* it = t->item(r, c);
+      if (!it) continue;
+      for (auto& v : verdicts) {
+        if (h == QLatin1String(v.column) && it->text() == "1") {
+          it->setBackground(bad);
+          ++v.count;
+        }
+      }
+    }
+    if (hiddenCol >= 0 && t->item(r, hiddenCol) && t->item(r, hiddenCol)->text().toLongLong() > 0) {
+      t->item(r, hiddenCol)->setBackground(bad);
+      ++hiddenCount;
+    }
+    if (flagsCol >= 0 && t->item(r, flagsCol)) {
+      if (t->item(r, flagsCol)->text().trimmed().isEmpty()) ++clean;
+      else t->item(r, flagsCol)->setBackground(bad);
+    }
+  }
+  QStringList parts;
+  for (const auto& v : verdicts)
+    if (v.count > 0) parts << QString("%1 %2").arg(v.count).arg(QString::fromLatin1(v.text));
+  if (hiddenCount > 0) parts << QString("%1 with evaluations missing from the reported count").arg(hiddenCount);
+  if (tab->auditInfoLbl) {
+    tab->auditInfoLbl->setText(
+      QString("%1 method(s) audited; %2 without any flag.%3 One row per method; red cells are the flagged "
+              "checks, the 'flags' column lists them. Details per check are in the next tabs; the raw "
+              "per-run data (also final points on f0 and behaviour per budget window) are in the files "
+              "%4_*.csv of the output folder.")
+        .arg(nSummary).arg(clean)
+        .arg(parts.isEmpty() ? QString() : QString(" Flagged: %1.").arg(parts.join(", ")))
+        .arg(tab->auditOutPrefix));
+  }
+  tab->auditLoaded = true;
+}
+
+// Novelty / equivalence results: the CSV files of "--novelty --out-prefix p"
+// (see src/mode_novelty.cpp), one table each; verdicts coloured, the two
+// method x method matrices shown as a heat map.
+void MainWindow::tryLoadNoveltyForTab(int index) {
+  auto* tab = outputTab(index);
+  if (!tab || !tab->isNoveltyRun) return;
+  tab->noveltyLoaded = false;
+  if (tab->runtimeWorkingDir.isEmpty() || tab->noveltyOutPrefix.isEmpty()) {
+    if (tab->noveltyInfoLbl) tab->noveltyInfoLbl->setText("Results will appear here once the novelty test finishes.");
+    return;
+  }
+  const QDir wd(tab->runtimeWorkingDir);
+  auto pathFor = [&](const char* suffix) { return wd.filePath(tab->noveltyOutPrefix + QString::fromLatin1(suffix)); };
+
+  const int nReport = loadCsvIntoTableWidget(tab->noveltyReportTable, pathFor("_report.csv"));
+  loadCsvIntoTableWidget(tab->noveltyPairsTable, pathFor("_pairs.csv"));
+  loadCsvIntoTableWidget(tab->noveltyProfileTable, pathFor("_feature_profile.csv"));
+  const int nDist = loadCsvIntoTableWidget(tab->noveltyDistanceTable, pathFor("_distance_matrix.csv"));
+  loadCsvIntoTableWidget(tab->noveltySeparationTable, pathFor("_separation_matrix.csv"));
+  loadCsvIntoTableWidget(tab->noveltyClustersTable, pathFor("_clusters.csv"));
+  loadCsvIntoTableWidget(tab->noveltyClassesTable, pathFor("_classes.csv"));
+
+  if (nReport < 0) {
+    if (tab->noveltyInfoLbl)
+      tab->noveltyInfoLbl->setText(QString("No results file found.\nExpected files starting with:\n  %1\n"
+                                           "(the novelty test may have exited early -- check the Run Log tab)")
+                                     .arg(wd.filePath(tab->noveltyOutPrefix)));
+    return;
+  }
+
+  auto columnOf = [](const QTableWidget* t, const char* name) {
+    if (!t) return -1;
+    for (int c = 0; c < t->columnCount(); ++c)
+      if (t->horizontalHeaderItem(c) && t->horizontalHeaderItem(c)->text() == QLatin1String(name)) return c;
+    return -1;
+  };
+  // verdict colours: equivalent to a reference (the method is NOT new) red,
+  // distinct green, inconclusive amber
+  const QColor cDuplicate(220, 70, 60, 120), cEquivalent(235, 140, 50, 120), cDistinct(70, 170, 90, 100),
+      cInconclusive(215, 190, 60, 110);
+  auto colourVerdict = [&](QTableWidgetItem* it) {
+    if (!it) return;
+    const QString v = it->text();
+    if (v.startsWith("duplicate")) it->setBackground(cDuplicate);
+    else if (v.startsWith("behaviour-equivalent") || v.startsWith("equivalent") || v == "within-margin") it->setBackground(cEquivalent);
+    else if (v.startsWith("distinct")) it->setBackground(cDistinct);
+    else if (v.startsWith("inconclusive")) it->setBackground(cInconclusive);
+  };
+
+  int nDuplicate = 0, nEquivalent = 0, nDistinct = 0, nInconclusive = 0;
+  if (QTableWidget* t = tab->noveltyReportTable) {
+    const int cV = columnOf(t, "verdict");
+    for (int r = 0; r < t->rowCount() && cV >= 0; ++r) {
+      QTableWidgetItem* it = t->item(r, cV);
+      if (!it) continue;
+      colourVerdict(it);
+      const QString v = it->text();
+      if (v.startsWith("duplicate")) ++nDuplicate;
+      else if (v.startsWith("behaviour-equivalent")) ++nEquivalent;
+      else if (v.startsWith("distinct")) ++nDistinct;
+      else ++nInconclusive;
+    }
+  }
+  // pairs: pooled rows in bold; behaviour / performance verdicts coloured;
+  // null-control summary (reference vs itself must not come out distinct)
+  int nullPairs = 0, nullDistinct = 0, nullEquivalent = 0;
+  if (QTableWidget* t = tab->noveltyPairsTable) {
+    const int cType = columnOf(t, "pair_type"), cProb = columnOf(t, "problem"), cBeh = columnOf(t, "behaviour"),
+              cPerf = columnOf(t, "performance");
+    for (int r = 0; r < t->rowCount(); ++r) {
+      const bool pooled = cProb >= 0 && t->item(r, cProb) && t->item(r, cProb)->text() == "pooled";
+      if (pooled) {
+        for (int c = 0; c < t->columnCount(); ++c)
+          if (QTableWidgetItem* it = t->item(r, c)) { QFont f = it->font(); f.setBold(true); it->setFont(f); }
+        if (cType >= 0 && t->item(r, cType) && t->item(r, cType)->text() == "null-control" && cBeh >= 0 && t->item(r, cBeh)) {
+          ++nullPairs;
+          if (t->item(r, cBeh)->text().startsWith("distinct")) ++nullDistinct;
+          if (t->item(r, cBeh)->text().startsWith("equivalent")) ++nullEquivalent;
+        }
+      }
+      if (cBeh >= 0) colourVerdict(t->item(r, cBeh));
+      if (cPerf >= 0 && t->item(r, cPerf)) {
+        QTableWidgetItem* it = t->item(r, cPerf);
+        if (it->text() == "equivalent") it->setBackground(cEquivalent);
+      }
+    }
+    t->resizeColumnsToContents();   // again: the bold pooled rows are wider
+  }
+  // heat maps: value in [0, 1] -> white .. blue
+  auto heat = [](QTableWidget* t) {
+    if (!t) return;
+    for (int r = 0; r < t->rowCount(); ++r)
+      for (int c = 1; c < t->columnCount(); ++c) {
+        QTableWidgetItem* it = t->item(r, c);
+        if (!it || it->text().isEmpty()) continue;
+        bool ok = false;
+        const double v = it->text().toDouble(&ok);
+        if (!ok) continue;
+        const double x = std::min(1.0, std::max(0.0, v));
+        it->setBackground(QColor(40, 90, 200, int(20 + 200 * x)));
+        if (x > 0.6) it->setForeground(QColor(Qt::white));
+        it->setTextAlignment(Qt::AlignCenter);
+      }
+  };
+  heat(tab->noveltyDistanceTable);
+  heat(tab->noveltySeparationTable);
+  if (tab->noveltyDistanceTable) tab->noveltyDistanceTable->resizeColumnsToContents();
+  if (tab->noveltySeparationTable) tab->noveltySeparationTable->resizeColumnsToContents();
+  if (QTableWidget* t = tab->noveltyClassesTable; t && t->rowCount() == 0 && t->columnCount() > 0) {
+    // header only: no equivalent pair at all
+    t->setRowCount(1);
+    t->setItem(0, 0, new QTableWidgetItem("(none)"));
+    if (t->columnCount() > 2) t->setItem(0, 2, new QTableWidgetItem("no pair of methods is behaviour-equivalent"));
+    t->resizeColumnsToContents();
+  }
+
+  if (tab->noveltyInfoLbl) {
+    QString nullText;
+    if (nullPairs > 0)
+      nullText = QString(" Null control (each reference vs itself with other seeds): %1/%2 distinct (should be at most "
+                         "about alpha), %3/%2 shown equivalent.").arg(nullDistinct).arg(nullPairs).arg(nullEquivalent);
+    tab->noveltyInfoLbl->setText(
+      QString("%1 candidate(s): %2 duplicate, %3 behaviour-equivalent to a reference, %4 distinct from every "
+              "reference, %5 inconclusive.%6 Red = equivalent to a reference (not a new search behaviour), green = "
+              "distinct, amber = not enough evidence either way. nearest_reference / energy_H: the closest reference "
+              "by the graded distance; main_differences: what separates the candidate from it.%7 Raw data (runs, "
+              "fingerprints) in the files %8_*.csv of the output folder.")
+        .arg(nReport).arg(nDuplicate).arg(nEquivalent).arg(nDistinct).arg(nInconclusive).arg(nullText)
+        .arg(nDist < 0 ? QString(" (Matrices, clusters and classes: run with 'All pairs'.)") : QString())
+        .arg(tab->noveltyOutPrefix));
+  }
+  tab->noveltyLoaded = true;
+}
+
 // Rebuilds the Friedman rank-bar plot and the Wilcoxon box plot for one
 // Portfolio output tab from whatever is currently in its (already loaded)
 // Summary and Wilcoxon tables, for whichever metric the tab's Metric combo
@@ -3110,7 +3536,7 @@ void MainWindow::rebuildPortfolioPlotsForTab(int index) {
 
 void MainWindow::tryLoadConvergenceForTab(int index) {
   auto* tab = outputTab(index);
-  if (!tab || tab->isPortfolioRun) return;   // Portfolio tabs have no *_convergence.csv; see tryLoadPortfolioForTab()
+  if (!tab || tab->isPortfolioRun || tab->isAuditRun || tab->isNoveltyRun) return;   // Portfolio/audit/novelty tabs have no *_convergence.csv; see tryLoadPortfolioForTab()/tryLoadAuditForTab()/tryLoadNoveltyForTab()
   if (!tab || !tab->convergenceInfo) return;
 
   auto setConvInfo = [&](const QString& msg) {

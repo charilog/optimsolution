@@ -64,12 +64,22 @@ void CSO::init() {
 
     std::uniform_real_distribution<double> U01(0.0, 1.0);
 
+    // Initial positions from the [init] options (they used to be always
+    // uniform, ignoring [init] type, unlike almost every other method).
+    std::vector<Vec> X0;
+    {
+        Initializer initSampler;
+        initSampler.configure(initopt_);
+        X0 = initSampler.samplePopulation(*prob_, rng_, pop_);
+    }
+
     for (int i = 0; i < pop_; ++i) {
         for (int j = 0; j < D; ++j) {
             const double lo = L[j], hi = U[j];
             const double range = (std::isfinite(lo) && std::isfinite(hi)) ? (hi - lo) : 20.0;
             const double base_lo = std::isfinite(lo) ? lo : -10.0;
-            X_[i][j] = base_lo + U01(rng_) * range;
+            X_[i][j] = (i < (int)X0.size() && j < (int)X0[i].size() && std::isfinite(X0[i][j]))
+                       ? X0[i][j] : base_lo + U01(rng_) * range;
             // Small initial velocity (fraction of the box range), matching
             // the paper's guidance that CSO does not rely on large initial
             // exploratory velocities the way some PSO variants do -- the

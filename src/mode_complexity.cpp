@@ -42,6 +42,9 @@
 #include <sstream>
 #include <string>
 #include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 namespace optimsolution {
 
@@ -94,7 +97,7 @@ double measureT0() {
 double measureT1(const std::string& problem, int D, long long evals) {
     auto p = makeProblem(problem);
     if (!p) return -1.0;
-    p->init(D);
+    try { p->init(D); } catch (const std::exception&) { return -1.0; }   // dimension not supported
     std::mt19937_64 rng(12345);
     std::vector<Vec> pts(1000, Vec(D));
     for (auto& v : pts)
@@ -121,6 +124,11 @@ double measureRun(const std::string& method, const std::string& problem, int D,
     p->init(D);
 
     Config cfg = Config::load(cfgFile, method);
+    // The CEC procedure times the algorithm on ONE thread: the island
+    // methods (ppso, pde, pga, psioa, psao) would otherwise spread T2 over
+    // several cores and look cheaper than they are.
+    cfg.methodKV.kv["use_openmp"] = "0";
+    cfg.methodKV.kv["threads"] = "1";
     cfg.g.max_evals = evals;          // fixed budget of the protocol ...
     cfg.g.max_evals_per_dim = 0;      // ... not the "<N>xD" budget of the cfg file
     cfg.g.runs = 1;
@@ -131,7 +139,13 @@ double measureRun(const std::string& method, const std::string& problem, int D,
     opt->setGeneralOptions(cfg.g);
     opt->setTermination(cfg.t);
     opt->setInitOptions(cfg.init);
-    opt->setEndLocalFromGlobal(cfg.g.end_local_refine, lower(cfg.g.end_local_method));
+    {
+        // [global] end_local_* overridden by the method's own section, as in
+        // every other run mode (see effectiveEndLocal() in config.h).
+        bool elr = false; std::string elm;
+        effectiveEndLocal(cfg, elr, elm);
+        opt->setEndLocalFromGlobal(elr, elm);
+    }
     opt->configure(cfg.methodKV);
     opt->setRunIndex(runIndex);
 
@@ -187,6 +201,9 @@ int runComplexityCli(int argc, char** argv, const std::string& cfgFile) {
     for (auto& m : methods)
         if (!makeMethod(m)) { std::fprintf(stderr, "Unknown method: %s\n", m.c_str()); return 1; }
 
+#ifdef _OPENMP
+    omp_set_num_threads(1);   // serial timings, see measureRun()
+#endif
     // T0
     std::vector<double> t0s;
     measureT0();                                         // warm-up
@@ -200,7 +217,11 @@ int runComplexityCli(int argc, char** argv, const std::string& cfgFile) {
 
     for (int D : dims) {
         std::vector<double> t1s;
-        measureT1(problem, D, evals);                    // warm-up
+        if (measureT1(problem, D, evals) < 0.0) {        // warm-up (also checks D)
+            std::fprintf(stderr, "[complexity] problem '%s' does not support D = %d; skipped\n",
+                         problem.c_str(), D);
+            continue;
+        }
         for (int r = 0; r < reps; ++r) t1s.push_back(measureT1(problem, D, evals));
         const double T1 = median(t1s);
         std::printf("D = %d: T1 = %.6f s (median of %d)\n", D, T1, reps);

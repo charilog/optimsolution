@@ -4,8 +4,14 @@
 
 namespace optimsolution {
 
+// Penalty weight. BUGFIX: it was 1e6; with a quadratic penalty the best
+// penalized point then lay clearly OUTSIDE the feasible region (pressure
+// vessel: violation 3.6e-3 and f = 5864.7 < f* = 5885.3; speed reducer 6.9e-4;
+// three-bar truss 6.6e-5), so the "best" results were infeasible designs.
+// With 1e12 the best penalized point is feasible to ~1e-9 and equals the
+// known optimum.
 SpringDesign::SpringDesign()
-    : w_pen_(1.0e6)
+    : w_pen_(1.0e12)
 {
     setName("springdesign");
     setFullName("Tension/Compression Spring Design");
@@ -13,7 +19,8 @@ SpringDesign::SpringDesign()
     setSeparability("non-separable");
     setCategory("mechanical engineering design benchmark");
 
-    setKnownGlobalOptimum(0.012665);
+    setKnownGlobalOptimum(0.01266523278832);
+    setGlobalOptimumPrecision(1e-12);
 }
 
 void SpringDesign::init(int /*dim*/) {
@@ -23,11 +30,29 @@ void SpringDesign::init(int /*dim*/) {
     Vec hi = {2.0,  1.3,  15.0};
     setBounds(lo, hi);
 
-    Vec xopt = {0.05169, 0.35673, 11.28896};
-    setKnownGlobalOptimum(0.012665, xopt);
+    // CORRECTION: f* was the rounded 0.012665 (below the true minimum 0.0126652328, so no run could reach it).
+
+    Vec xopt = {0.0516890610582, 0.356717739208, 11.2889657863};
+    setKnownGlobalOptimum(0.01266523278832, xopt);
+    setGlobalOptimumPrecision(1e-12);
 }
 
+// The penalized objective (see evaluateParts()).
 double SpringDesign::evaluate_core(const Vec& x) {
+    double v = 0.0;
+    return evaluateParts(x, v);
+}
+
+// Largest (normalized) violation of the original constraints at x, i.e. the
+// largest term of the penalty; 0 = feasible. Counts no evaluation.
+double SpringDesign::constraintViolation(const Vec& x) {
+    double v = 0.0;
+    evaluateParts(x, v);
+    return v;
+}
+
+double SpringDesign::evaluateParts(const Vec& x, double& maxViol) const {
+    maxViol = 0.0;
     const double d = clampd(x[0], 0.05, 2.0);
     const double D = clampd(x[1], 0.25, 1.3);
     const double N = clampd(x[2], 2.0,  15.0);
@@ -44,10 +69,11 @@ double SpringDesign::evaluate_core(const Vec& x) {
     const double g4 = (d + D) / 1.5 - 1.0;
 
     double penalty = 0.0;
-    penalty += std::pow(pos(g1), 2.0);
-    penalty += std::pow(pos(g2), 2.0);
-    penalty += std::pow(pos(g3), 2.0);
-    penalty += std::pow(pos(g4), 2.0);
+    auto addV = [&](double v) { penalty += v * v; if (v > maxViol) maxViol = v; };
+    addV(pos(g1));
+    addV(pos(g2));
+    addV(pos(g3));
+    addV(pos(g4));
 
     double f = cost + w_pen_ * penalty;
     if (!std::isfinite(f)) f = 1e12;

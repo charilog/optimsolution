@@ -106,7 +106,12 @@ Config Config::load(const std::string &path, const std::string &methodName)
     c.g.max_iters   = getInt("global", "max_iters",   c.g.max_iters);
     // max_evals normally a plain integer (unchanged path, used literally by
     // every method that doesn't opt into per-dimension scaling below).
-    c.g.max_evals   = (long long)getInt("global", "max_evals", (int)c.g.max_evals);
+    // Read as long long: budgets above 2^31-1 used to fail std::stoi and
+    // silently fall back to the default 150000.
+    {
+        const std::string raw = getStr("global", "max_evals", "");
+        if (!raw.empty()) { try { c.g.max_evals = std::stoll(raw); } catch (...) {} }
+    }
     // Additionally recognize "<N>xD" / "<N>XD" / "<N>*D" (case-insensitive,
     // optional whitespace around the separator) as a request to scale the
     // budget by the problem's dimension: N is captured into
@@ -154,6 +159,7 @@ Config Config::load(const std::string &path, const std::string &methodName)
         c.g.csv_enable      = getInt("global", "csv_enable",      c.g.csv_enable ? 1 : 0) != 0;
         c.g.csv_convergence = getInt("global", "csv_convergence", c.g.csv_convergence ? 1 : 0) != 0;
         c.g.csv_summary     = getInt("global", "csv_summary",     c.g.csv_summary ? 1 : 0) != 0;
+        c.g.csv_runs        = getInt("global", "csv_runs",        c.g.csv_runs ? 1 : 0) != 0;
         c.g.csv_prefix      = getStr("global", "csv_prefix",      c.g.csv_prefix);
     }
 
@@ -174,6 +180,11 @@ Config Config::load(const std::string &path, const std::string &methodName)
 
     // [methodName]
     std::string msec = toLower(methodName);
+    // An ablation variant of the integrity audit (<m>_ti / <m>_cr) has no
+    // section of its own: it runs with the settings of its original <m>.
+    if (!S.count(msec) && msec.size() > 3 &&
+        (msec.compare(msec.size() - 3, 3, "_ti") == 0 || msec.compare(msec.size() - 3, 3, "_cr") == 0))
+        msec.resize(msec.size() - 3);
     if (S.count(msec)){
         for (auto &kv : S[msec])
             c.methodKV.kv[kv.first] = kv.second;

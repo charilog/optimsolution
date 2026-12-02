@@ -19,8 +19,8 @@ namespace optimsolution {
  *   g4 = (x0+x1)/1.5 - 1
  *
  * Domain: 0.05<=x0<=2.0, 0.25<=x1<=1.3, 2.0<=x2<=15.0.
- * Known best (literature): f* ~= 0.012665 at
- *   x* ~= (0.05169, 0.35673, 11.28896).
+ * Optimum: f* = 0.012665232788 at
+ *   x* ~= (0.05169, 0.35672, 11.28897).
  */
 class SpringDesign : public Problem {
 public:
@@ -29,9 +29,12 @@ public:
 
 protected:
     double evaluate_core(const Vec& x) override;  // penalized objective
+    bool   hasConstraints() const override { return true; }
+    double constraintViolation(const Vec& x) override;  // 0 = feasible
     void   gradient_core(const Vec& x, Vec& g) override; // numeric forward diffs
 
 private:
+    double evaluateParts(const Vec& x, double& maxViol) const;  // objective + violation
     double w_pen_;
 
     static inline double clampd(double v, double lo, double hi) {

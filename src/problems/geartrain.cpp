@@ -12,7 +12,7 @@ GearTrain::GearTrain()
     setSeparability("non-separable");
     setCategory("mechanical engineering design benchmark");
 
-    setKnownGlobalOptimum(2.7e-12);
+    setKnownGlobalOptimum(0.0);
 }
 
 void GearTrain::init(int /*dim*/) {
@@ -21,8 +21,12 @@ void GearTrain::init(int /*dim*/) {
     Vec lo(4, 12.0), hi(4, 60.0);
     setBounds(lo, hi);
 
-    Vec xopt = {19.0, 16.0, 43.0, 49.0};
-    setKnownGlobalOptimum(2.7e-12, xopt);
+    // CORRECTION: f* = 2.7e-12 at (19,16,43,49) is the optimum of the INTEGER
+
+    // version; this continuous relaxation reaches the exact ratio 1/6.931, f* = 0.
+
+    Vec xopt = {22.4818723028, 20.8183669928, 57.7404817542, 56.1816684677};
+    setKnownGlobalOptimum(0.0, xopt);
 }
 
 double GearTrain::evaluate_core(const Vec& x) {

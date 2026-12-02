@@ -13,6 +13,7 @@ Eggholder::Eggholder()
     setCategory("continuous benchmark test function");
 
     setKnownGlobalOptimum(-959.6407);
+    setGlobalOptimumPrecision(5e-5); // f* published as -959.6407: known to +-5e-5
 }
 
 void Eggholder::init(int /*dim*/)
@@ -24,6 +25,7 @@ void Eggholder::init(int /*dim*/)
 
     Vec xopt = {512.0, 404.2319};
     setKnownGlobalOptimum(-959.6407, xopt);
+    setGlobalOptimumPrecision(5e-5); // f* published as -959.6407: known to +-5e-5
 }
 
 double Eggholder::evaluate_core(const Vec& x)

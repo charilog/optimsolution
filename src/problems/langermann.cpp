@@ -17,6 +17,7 @@ Langermann::Langermann()
     c_ = { 1.0, 2.0, 5.0, 2.0, 3.0 };
 
     setKnownGlobalOptimum(-5.1621);
+    setGlobalOptimumPrecision(5e-5); // f* published as -5.1621: known to +-5e-5
 }
 
 void Langermann::init(int /*dim*/)
@@ -28,6 +29,7 @@ void Langermann::init(int /*dim*/)
 
     Vec xopt = {2.00299, 1.006};
     setKnownGlobalOptimum(-5.1621, xopt);
+    setGlobalOptimumPrecision(5e-5); // f* published as -5.1621: known to +-5e-5
 }
 
 double Langermann::evaluate_core(const Vec& x)

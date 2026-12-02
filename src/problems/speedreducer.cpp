@@ -4,8 +4,14 @@
 
 namespace optimsolution {
 
+// Penalty weight. BUGFIX: it was 1e6; with a quadratic penalty the best
+// penalized point then lay clearly OUTSIDE the feasible region (pressure
+// vessel: violation 3.6e-3 and f = 5864.7 < f* = 5885.3; speed reducer 6.9e-4;
+// three-bar truss 6.6e-5), so the "best" results were infeasible designs.
+// With 1e12 the best penalized point is feasible to ~1e-9 and equals the
+// known optimum.
 SpeedReducer::SpeedReducer()
-    : w_pen_(1.0e6)
+    : w_pen_(1.0e12)
 {
     setName("speedreducer");
     setFullName("Speed Reducer (Gearbox) Design");
@@ -13,7 +19,8 @@ SpeedReducer::SpeedReducer()
     setSeparability("non-separable");
     setCategory("mechanical engineering design benchmark");
 
-    setKnownGlobalOptimum(2994.47);
+    setKnownGlobalOptimum(2994.471065);
+    setGlobalOptimumPrecision(1e-6);
 }
 
 void SpeedReducer::init(int /*dim*/) {
@@ -23,11 +30,29 @@ void SpeedReducer::init(int /*dim*/) {
     Vec hi = {3.6, 0.8, 28.0, 8.3, 8.3, 3.9, 5.5};
     setBounds(lo, hi);
 
-    Vec xopt = {3.5, 0.7, 17.0, 7.3, 7.71532, 3.35054, 5.28665};
-    setKnownGlobalOptimum(2994.47, xopt);
+    // CORRECTION: f* was the rounded 2994.47; the optimum of this (Golinski) formulation is 2994.471065 (verified, feasible to 1e-9).
+
+    Vec xopt = {3.5, 0.7, 17.0, 7.3, 7.71531990969, 3.35021466594, 5.28665446396};
+    setKnownGlobalOptimum(2994.471065, xopt);
+    setGlobalOptimumPrecision(1e-6);
 }
 
+// The penalized objective (see evaluateParts()).
 double SpeedReducer::evaluate_core(const Vec& x) {
+    double v = 0.0;
+    return evaluateParts(x, v);
+}
+
+// Largest (normalized) violation of the original constraints at x, i.e. the
+// largest term of the penalty; 0 = feasible. Counts no evaluation.
+double SpeedReducer::constraintViolation(const Vec& x) {
+    double v = 0.0;
+    evaluateParts(x, v);
+    return v;
+}
+
+double SpeedReducer::evaluateParts(const Vec& x, double& maxViol) const {
+    maxViol = 0.0;
     const double x0 = clampd(x[0], 2.6, 3.6);
     const double x1 = clampd(x[1], 0.7, 0.8);
     const double x2 = clampd(x[2], 17.0, 28.0);
@@ -66,17 +91,18 @@ double SpeedReducer::evaluate_core(const Vec& x) {
     const double g11 = (1.1 * x6 + 1.9) / x4 - 1.0;
 
     double penalty = 0.0;
-    penalty += pos(g1) * pos(g1);
-    penalty += pos(g2) * pos(g2);
-    penalty += pos(g3) * pos(g3);
-    penalty += pos(g4) * pos(g4);
-    penalty += pos(g5) * pos(g5);
-    penalty += pos(g6) * pos(g6);
-    penalty += pos(g7) * pos(g7);
-    penalty += pos(g8) * pos(g8);
-    penalty += pos(g9) * pos(g9);
-    penalty += pos(g10) * pos(g10);
-    penalty += pos(g11) * pos(g11);
+    auto addV = [&](double v) { penalty += v * v; if (v > maxViol) maxViol = v; };
+    addV(pos(g1));
+    addV(pos(g2));
+    addV(pos(g3));
+    addV(pos(g4));
+    addV(pos(g5));
+    addV(pos(g6));
+    addV(pos(g7));
+    addV(pos(g8));
+    addV(pos(g9));
+    addV(pos(g10));
+    addV(pos(g11));
 
     double f = cost + w_pen_ * penalty;
     if (!std::isfinite(f)) f = 1e12;

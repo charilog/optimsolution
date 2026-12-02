@@ -153,6 +153,7 @@ private:
     double overrun_weight_;
     double corridor_weight_;
     double corridor_slack_;
+    double m3_corridor_norm_dim_;   // 0 = corridor penalties summed over the stages (default); >0 = sum scaled by m3_corridor_norm_dim/D
 
     // ── Difficulty-onset gates (dimension-keyed logistic severity) ──────
     double D0_base_, width_base_;   // baseline onset pivot / transition width (default: 60, 12)

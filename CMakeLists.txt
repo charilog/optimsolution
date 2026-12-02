@@ -173,6 +173,21 @@ add_library(optimcore
     src/problems/cec2017_f28.cpp
     src/problems/cec2017_f29.cpp
     src/problems/cec2017_f30.cpp
+    src/problems/cec2013lsgo_f1.cpp
+    src/problems/cec2013lsgo_f2.cpp
+    src/problems/cec2013lsgo_f3.cpp
+    src/problems/cec2013lsgo_f4.cpp
+    src/problems/cec2013lsgo_f5.cpp
+    src/problems/cec2013lsgo_f6.cpp
+    src/problems/cec2013lsgo_f7.cpp
+    src/problems/cec2013lsgo_f8.cpp
+    src/problems/cec2013lsgo_f9.cpp
+    src/problems/cec2013lsgo_f10.cpp
+    src/problems/cec2013lsgo_f11.cpp
+    src/problems/cec2013lsgo_f12.cpp
+    src/problems/cec2013lsgo_f13.cpp
+    src/problems/cec2013lsgo_f14.cpp
+    src/problems/cec2013lsgo_f15.cpp
     src/problems/zdt1.cpp
     src/problems/zdt2.cpp
     src/problems/zdt3.cpp
@@ -190,6 +205,15 @@ add_library(optimcore
     src/methods/turbo.cpp
     src/methods/rembo.cpp
     src/methods/ccdg2.cpp
+    src/methods/shadeils.cpp
+    src/methods/mts.cpp
+    src/methods/mos.cpp
+    src/methods/mlshadespa.cpp
+    src/methods/ccrdg3.cpp
+    src/methods/snake.cpp
+    src/methods/flood.cpp
+    src/methods/cpo.cpp
+    src/methods/wso.cpp
     src/methods/cso.cpp
     src/methods/lmmaes.cpp
     src/methods/vkdcmaes.cpp
@@ -219,6 +243,7 @@ add_library(optimcore
     src/methods/tridentde.cpp
     src/methods/mlshaderl.cpp
     src/methods/jso.cpp
+    src/methods/mjso.cpp
     src/methods/ea4eig.cpp
     src/methods/ude3.cpp
     src/methods/jde.cpp
@@ -245,23 +270,14 @@ add_library(optimcore
     src/methods/kh.cpp
     src/methods/hba.cpp
 	src/methods/arq2.cpp
-	src/methods/ujso.cpp	
-	src/methods/mjso.cpp
 	src/methods/ude.cpp
 	src/methods/atde.cpp
-	src/methods/sfcde.cpp
-	src/methods/awjso.cpp
 	src/methods/gahs.cpp	
-	src/methods/bwjso.cpp
-	src/methods/bjso.cpp
 	src/methods/nlshadelbc.cpp
-	src/methods/arq3.cpp
-	src/methods/hades.cpp
 	src/methods/lracmaes.cpp
 	src/methods/lmcmaes.cpp
 	src/methods/sparq.cpp	
 	src/methods/lsrtde.cpp
-	src/methods/ide.cpp
 	src/methods/imspsodni.cpp
 	src/methods/spso2011.cpp
 	src/methods/hclpso.cpp
@@ -291,6 +307,22 @@ add_library(optimcore
 target_include_directories(optimcore PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
 # ---------------------------------------------------------------------
+# Ablation variants of the integrity audit (src/methods/ablation/):
+# <m>_ti = the method with its origin-dependent operator rewritten on
+# differences of positions.
+# Used only by the audit's "Ablation variants" option (research for the
+# audit article). The original methods in src/methods/ are untouched.
+# Configure with -DOPTIMSOLUTION_ABLATION_VARIANTS=OFF, or delete the
+# folder src/methods/ablation/, to build without them.
+# ---------------------------------------------------------------------
+option(OPTIMSOLUTION_ABLATION_VARIANTS "Build the ablation variants of the integrity audit" ON)
+if(OPTIMSOLUTION_ABLATION_VARIANTS AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/methods/ablation)
+    file(GLOB OPTIMSOLUTION_ABLATION_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/src/methods/ablation/*.cpp)
+    target_sources(optimcore PRIVATE ${OPTIMSOLUTION_ABLATION_SOURCES})
+    target_compile_definitions(optimcore PRIVATE OPTIMSOLUTION_ABLATION=1)
+endif()
+
+# ---------------------------------------------------------------------
 # OpenMP (optional, used for parallel independent runs)
 # ---------------------------------------------------------------------
 find_package(OpenMP QUIET COMPONENTS CXX)
@@ -305,8 +337,25 @@ endif()
 # ---------------------------------------------------------------------
 # CLI executable (console subsystem)
 # ---------------------------------------------------------------------
-add_executable(optimsolution src/main.cpp src/mode_nnlandscape.cpp src/mode_portfolio.cpp src/mode_complexity.cpp)
+add_executable(optimsolution src/main.cpp src/mode_nnlandscape.cpp src/mode_portfolio.cpp src/mode_complexity.cpp src/mode_audit.cpp src/mode_novelty.cpp)
 target_link_libraries(optimsolution PRIVATE optimcore)
+
+# Optional self-tests. Off by default.
+#   audit_selftest          integrity audit on synthetic methods with known defects (src/test_audit.cpp)
+#   novelty_stats_selftest  statistics of --novelty vs scipy / brute force / simulation (src/test_novelty_stats.cpp)
+#   novelty_selftest        --novelty end to end on synthetic methods with known relations (src/test_novelty.cpp)
+#   novelty_bound_sim       simulation of the equivalence bounds of --novelty (src/test_novelty_bounds.cpp)
+option(OPTIMSOLUTION_BUILD_TESTS "Build the self-tests (audit_selftest, novelty_stats_selftest, novelty_selftest, novelty_bound_sim)" OFF)
+if(OPTIMSOLUTION_BUILD_TESTS)
+    add_executable(audit_selftest src/test_audit.cpp src/mode_audit.cpp)
+    target_link_libraries(audit_selftest PRIVATE optimcore)
+    add_executable(novelty_stats_selftest src/test_novelty_stats.cpp)
+    target_include_directories(novelty_stats_selftest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_executable(novelty_selftest src/test_novelty.cpp src/mode_novelty.cpp)
+    target_link_libraries(novelty_selftest PRIVATE optimcore)
+    add_executable(novelty_bound_sim src/test_novelty_bounds.cpp)
+    target_include_directories(novelty_bound_sim PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+endif()
 
 # ---------------------------------------------------------------------
 # GUI (defined by -DCMAKE_PROJECT_INCLUDE=cmake/optimsolution_gui.cmake)

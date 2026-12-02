@@ -1,4 +1,5 @@
 #include "lracmaes.h"
+#include "eigen_sym.h"
 #include "init.h"
 #include "options.h"
 
@@ -126,9 +127,15 @@ void LRACMAES::init()
     m_.assign(D, 0.0);
     bool have_bounds = (static_cast<int>(L.size()) == D &&
                         static_cast<int>(U.size()) == D);
-    if (have_bounds) {
-        for (int j = 0; j < D; ++j) m_[j] = 0.5 * (L[j] + U[j]);
-    } else {
+    // BUGFIX (centre bias): the mean used to start at the CENTRE of the box.
+    // Many classical benchmarks (sphere, rastrigin, ackley, griewank, ...)
+    // have their optimum exactly there, so this method evaluated the global
+    // optimum with its very first samples (rastrigin, D=10: f = 0 within 200
+    // evaluations) while every population method had to find it. The mean
+    // is now one point drawn with the [init] options (a different start for
+    // every run seed), like the initial population of the other methods.
+    (void)have_bounds;
+    {
         Initializer initSampler;
         initSampler.configure(initopt_);
         auto X0 = initSampler.samplePopulation(*prob_, rng_, 1);
@@ -237,60 +244,24 @@ void LRACMAES::ensureBounds(Vec& x)
 // =========================================================================
 //  Jacobi eigen-decomposition  (symmetric A → evecs, evals = sqrt(eigenvalues))
 // =========================================================================
+// BUGFIX (speed + accuracy): this used a classical Jacobi iteration that
+// searched the whole matrix for the largest off-diagonal element before every
+// rotation (up to 50*D^2 rotations, absolute tolerance 1e-12): O(D^4) per
+// decomposition, so a run on a 120-dimensional problem took hours, and for
+// matrices of small scale it stopped before any rotation. It now uses the
+// Householder + QL routine of include/eigen_sym.h (O(D^3), scale-free).
 void LRACMAES::eigenDecomposition(const Mat& Cin, Mat& evecs, Vec& evals)
 {
     const int D = (int)Cin.size();
     if (D <= 0) return;
 
-    Mat A = Cin;
-    // enforce symmetry
-    for (int i = 0; i < D; ++i)
-        for (int j = i+1; j < D; ++j) {
-            double v = 0.5 * (A[i][j] + A[j][i]);
-            A[i][j] = A[j][i] = v;
-        }
+    Vec ev;
+    symmetricEigen(Cin, evecs, ev);   // evecs columns = eigenvectors
 
-    evecs.assign(D, Vec(D, 0.0));
-    for (int i = 0; i < D; ++i) evecs[i][i] = 1.0;
-
-    const int maxIter = std::max(50 * D * D, 10);
-    const double eps  = 1e-12;
-
-    for (int it = 0; it < maxIter; ++it) {
-        int p = 0, q = 1;
-        double mx = std::fabs(A[0][1]);
-        for (int i = 0; i < D; ++i)
-            for (int j = i+1; j < D; ++j) {
-                double v = std::fabs(A[i][j]);
-                if (v > mx) { mx = v; p = i; q = j; }
-            }
-        if (mx < eps) break;
-
-        double app = A[p][p], aqq = A[q][q], apq = A[p][q];
-        double phi = 0.5 * std::atan2(2.0 * apq, aqq - app);
-        double c = std::cos(phi), s = std::sin(phi);
-
-        for (int k = 0; k < D; ++k) {
-            double akp = A[k][p], akq = A[k][q];
-            A[k][p] = c * akp - s * akq;
-            A[k][q] = s * akp + c * akq;
-        }
-        for (int k = 0; k < D; ++k) {
-            double apk = A[p][k], aqk = A[q][k];
-            A[p][k] = c * apk - s * aqk;
-            A[q][k] = s * apk + c * aqk;
-        }
-        for (int k = 0; k < D; ++k) {
-            double bkp = evecs[k][p], bkq = evecs[k][q];
-            evecs[k][p] = c * bkp - s * bkq;
-            evecs[k][q] = s * bkp + c * bkq;
-        }
-    }
-
-    evals.assign(D, 0.0);
+    evals.assign(D, 0.0);   // square roots of the eigenvalues (as before)
     for (int i = 0; i < D; ++i) {
-        double val = A[i][i];
-        if (val < 0.0) val = 0.0;
+        double val = ev[i];
+        if (!(val > 0.0)) val = 0.0;
         double d = std::sqrt(val);
         if (d < 1e-16) d = 1e-16;
         evals[i] = d;

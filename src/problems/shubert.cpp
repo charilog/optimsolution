@@ -12,6 +12,7 @@ Shubert::Shubert()
     setCategory("continuous benchmark test function");
 
     setKnownGlobalOptimum(-186.7309);
+    setGlobalOptimumPrecision(5e-5); // f* published as -186.7309: known to +-5e-5
 }
 
 void Shubert::init(int /*dim*/)

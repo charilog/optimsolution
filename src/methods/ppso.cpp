@@ -186,6 +186,11 @@ void PPSO::pso_single_iteration_(Island& S){
 
     // Velocity/position update.
     for (size_t i=0;i<S.X.size(); ++i){
+        // BUGFIX (budget): also checked BEFORE the evaluation. With the
+        // check after it alone, every island after the one that used the
+        // last evaluation still made one (up to islands-1 evaluations over
+        // max_evals; found by --audit).
+        if (budget_checks_ && prob_->calls() >= max_evals_) break;
         const Vec& pbi = S.Pbest[i];
         const Vec& gbi = S.gbest_x;
 
@@ -223,7 +228,7 @@ void PPSO::pso_single_iteration_(Island& S){
             }
         }
 
-        if (prob_->calls() >= max_evals_) break;
+        if (budget_checks_ && prob_->calls() >= max_evals_) break;
     }
 }
 
@@ -356,15 +361,31 @@ void PPSO::one_iteration(){
         return;
     }
 
+    // BUGFIX (reproducibility): the islands used to run in parallel while
+    // each of them checked the SHARED evaluation counter after every
+    // evaluation. When the budget ran out during a sweep, which island
+    // stopped where depended on thread timing, so the same seed gave
+    // different results from run to run and between parallel_runs = 0 / 1.
+    // The islands now run in parallel only when the remaining budget
+    // certainly covers the whole sweep (no budget checks are needed then, so
+    // the result is exactly the serial one) and without in-run local search
+    // (which uses the shared RNG); otherwise this sweep runs serially in
+    // island order with the usual budget checks.
+    long long need = 0;   // evaluations of one full sweep (one per particle)
+    for (int k=0;k<islands_; ++k) if (!island_done_[k]) need += (long long)isl_[k].X.size();
+    const bool par = use_openmp_ && islands_ > 1 && local_rate_ <= 0.0
+                     && (max_evals_ - prob_->calls()) >= need;
+    budget_checks_ = !par;
 #ifdef _OPENMP
     int nthreads = threads_>0 ? threads_ : omp_get_max_threads();
-    if (!use_openmp_) nthreads = 1;
-    #pragma omp parallel for num_threads(nthreads) if(use_openmp_) schedule(static)
+    if (!par) nthreads = 1;
+    #pragma omp parallel for num_threads(nthreads) if(par) schedule(static)
     for (int k=0;k<islands_; ++k){
         if (!island_done_[k]) {
             pso_single_iteration_(isl_[k]);
         }
     }
+    budget_checks_ = true;
 #else
     for (int k=0;k<islands_; ++k){
         if (!island_done_[k]) {

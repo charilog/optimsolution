@@ -1,4 +1,5 @@
 #include "ccdg2.h"
+#include "init.h"
 #include <numeric>
 #include <limits>
 #include <cstdio>
@@ -29,6 +30,12 @@ void CCDG2::configure(const MethodConfig& mc) {
 }
 
 double CCDG2::safeEval(const Vec& xfull) {
+    // Budget guard: whole subpopulations are evaluated in one go (group
+    // initialisation, stale-fitness refresh, one generation), which used to
+    // overshoot max_evals by up to a subpopulation (e.g. 2037 of 2000).
+    // Once the budget is spent, candidates are no longer evaluated and are
+    // simply rejected (+inf).
+    if (prob_->calls() >= max_evals_) return std::numeric_limits<double>::infinity();
     double f = prob_->evaluate(xfull);
     if (!std::isfinite(f)) f = std::numeric_limits<double>::infinity();
     if (f < best_f_) {
@@ -463,13 +470,23 @@ void CCDG2::init() {
     context_f_ = std::numeric_limits<double>::infinity();
     context_version_ = 0;
 
-    // Seed the context vector at the box midpoint before grouping/first
-    // subpopulation initialisation (only used as a starting reference;
-    // every group immediately overwrites its own dims).
+    // Seed the context vector before grouping/first subpopulation
+    // initialisation (only used as a starting reference; every group
+    // immediately overwrites its own dims).
+    // BUGFIX (centre bias): it used to be the box MIDPOINT, which was then
+    // evaluated -- the global optimum of many classical benchmarks
+    // (sphere, rastrigin, ackley, ...), found with the first evaluation.
+    // It is now one point drawn with the [init] options.
     const auto& L = prob_->lb();
     const auto& U = prob_->ub();
     context_.assign(D, 0.0);
     for (int j = 0; j < D; ++j) context_[j] = 0.5 * (L[j] + U[j]);
+    {
+        Initializer initSampler;
+        initSampler.configure(initopt_);
+        auto X0 = initSampler.samplePopulation(*prob_, rng_, 1);
+        if (!X0.empty() && (int)X0[0].size() == D) context_ = X0[0];
+    }
     safeEval(context_);
     context_f_ = best_f_;
 

@@ -23,13 +23,14 @@
 // of the *iteration* sidesteps this completely: each segment is one
 // ordinary, fully-formed Optimizer::run() call (nothing about the 74
 // existing methods needs to change), and continuity across segments is
-// achieved by (a) reusing the SAME Problem instance across the whole relay
-// so its evaluation counter keeps accumulating toward one shared budget,
-// and (b) temporarily narrowing that Problem's bounds around the current
-// incumbent before each segment (see Problem::pushShrunkBounds(), added
-// alongside this mode) so the next method's own Initializer -- whatever
-// sampling distribution it uses -- starts near the incumbent rather than
-// re-exploring the whole box from scratch.
+// achieved by (a) making every evaluation on the SAME Problem instance
+// across the whole relay, so its evaluation counter keeps accumulating
+// toward one shared budget, and (b) giving each segment's method a box
+// around the current incumbent (see SegmentProblem below), so the next
+// method's own Initializer -- whatever sampling distribution it uses --
+// starts near the incumbent rather than re-exploring the whole box. Each
+// segment sees its own evaluation counter starting at 0, so methods whose
+// parameters follow the budget start every segment fresh.
 //
 // SWITCHING POLICIES
 // -------------------
@@ -237,10 +238,74 @@ PortfolioArgs parseArgs(int argc, char** argv) {
     return a;
 }
 
+// ---------------------------------------------------------------------
+// SegmentProblem: what ONE segment's optimizer sees.
+//
+// BUGFIX (schedules started "at the end of the run"): every segment used to
+// run directly on the shared Problem, with max_evals set to the CUMULATIVE
+// threshold calls()+segment. Every method whose parameters follow the
+// budget (calls()/max_evals: jSO/L-SHADE population reduction, GWO's a,
+// WOA, PSO inertia, HCLPSO, ...) therefore started the 2nd, 3rd, ... segment
+// as if it were already at 50%, 67%, ... of its run -- e.g. jSO began
+// segment 10 of 10 with its minimum population. Measured: jso on cec2017f5
+// after 180k prior evaluations ran 1897 instead of 426 generations, gwo
+// ended at 581 instead of 513.
+//
+// Each segment now runs on this thin wrapper: its calls() start at 0, so
+// a segment's budget is an ordinary run budget (schedules start fresh), while
+// every evaluation is still made -- and counted -- on the shared Problem
+// (one shared budget for the whole relay). Its box is the warm-start box
+// around the incumbent (replacing pushShrunkBounds()/popBounds() on the
+// shared Problem). Note that the methods search INSIDE that box for the
+// whole segment (most of them clamp to lb()/ub()): later segments are
+// trust-region searches around the incumbent, with the radius decaying
+// segment by segment.
+// ---------------------------------------------------------------------
+class SegmentProblem : public Problem {
+public:
+    SegmentProblem(Problem* base, const Vec* center, double radiusFrac)
+        : base_(base), start_(base->calls()) {
+        dim_ = base->dimension();
+        lb_  = base->lb();
+        ub_  = base->ub();
+        if (center && !center->empty()) {
+            double rf = radiusFrac;
+            if (rf <= 0.0) rf = 1e-6;
+            if (rf > 1.0)  rf = 1.0;
+            for (int j = 0; j < dim_; ++j) {
+                const double lo0 = base->lb()[j], hi0 = base->ub()[j];
+                const double half = 0.5 * rf * (hi0 - lo0);
+                const double c = (j < (int)center->size()) ? (*center)[j] : 0.5 * (lo0 + hi0);
+                double lo = std::max(lo0, c - half), hi = std::min(hi0, c + half);
+                if (lo > hi) std::swap(lo, hi);
+                lb_[j] = lo; ub_[j] = hi;
+            }
+        }
+        setName(base->name());
+        setFullName(base->fullName());
+        setModality(base->modality());
+        setSeparability(base->separability());
+        setCategory(base->category());
+        if (base->hasKnownGlobalOptimum()) {
+            setKnownGlobalOptimum(base->globalOptimum(), base->globalArgOptimum());
+            setGlobalOptimumPrecision(base->globalOptimumPrecision());
+        }
+    }
+    long long calls() const override { return base_->calls() - start_; }
+    int  dimension() const override { return dim_; }
+    void init(int) override {}   // the box is fixed by the constructor
+    double evaluate_core(const Vec& x) override { return base_->evaluate(x); }
+    void gradient_core(const Vec& x, Vec& g) override { g = base_->gradient(x); }
+private:
+    Problem*  base_;
+    long long start_;
+};
+
 // One segment's committed run: fresh Optimizer instance, fresh init(),
-// bounded by [prob->calls(), prob->calls()+evalsBudget) on the SHARED
-// Problem instance. Returns the segment's own best (x, f); the caller
-// decides whether that beats the running incumbent.
+// at most evalsBudget evaluations of the SHARED Problem, inside the
+// warm-start box around `center` (whole box when center is null). Returns
+// the segment's own best (x, f); the caller decides whether that beats the
+// running incumbent.
 struct SegmentResult {
     Vec    x;
     double f = std::numeric_limits<double>::infinity();
@@ -248,7 +313,8 @@ struct SegmentResult {
 };
 
 SegmentResult runOneSegment(const std::string& method, Problem* prob, const std::string& cfg_file,
-                             long long evalsBudget, unsigned long long seed, int runIndex) {
+                             long long evalsBudget, unsigned long long seed, int runIndex,
+                             const Vec* center, double radius) {
     SegmentResult out;
     auto opt = makeMethod(method);
     if (!opt) return out;
@@ -265,7 +331,7 @@ SegmentResult runOneSegment(const std::string& method, Problem* prob, const std:
     Config cfg = Config::load(cfg_file, method);
 
     GeneralOptions g = cfg.g;
-    g.max_evals = prob->calls() + evalsBudget;   // cumulative threshold on the shared Problem
+    g.max_evals = evalsBudget;   // relative to the segment (see SegmentProblem)
     // A handful of methods (jso, cmaes, lmcmaes, ea4eig, pso, gwo, sparq)
     // opt into reading max_evals_per_dim ("<N>xD" in the cfg file) instead
     // of max_evals literally (see options.h). Since segment budgets are
@@ -277,12 +343,19 @@ SegmentResult runOneSegment(const std::string& method, Problem* prob, const std:
     g.runs = 1;
 
     long long before = prob->calls();
-    opt->setProblem(prob);
+    SegmentProblem segProb(prob, center, radius);
+    opt->setProblem(&segProb);
     opt->setSeed(seed);
     opt->setGeneralOptions(g);
     opt->setTermination(cfg.t);
     opt->setInitOptions(cfg.init);
-    opt->setEndLocalFromGlobal(cfg.g.end_local_refine, toLower(cfg.g.end_local_method));
+    {
+        // [global] end_local_* overridden by the method's own section, as in
+        // every other run mode (see effectiveEndLocal() in config.h).
+        bool elr = false; std::string elm;
+        effectiveEndLocal(cfg, elr, elm);
+        opt->setEndLocalFromGlobal(elr, elm);
+    }
     opt->configure(cfg.methodKV);
     opt->setRunIndex(runIndex);
 
@@ -305,11 +378,11 @@ SegmentResult runOneSegment(const std::string& method, Problem* prob, const std:
 std::pair<std::string, SegmentResult> probeAndPick(const std::vector<std::string>& candidates,
                                                      Problem* prob, const std::string& cfg_file,
                                                      long long probeEvals, unsigned long long seed,
-                                                     int runIndex) {
+                                                     int runIndex, const Vec* center, double radius) {
     std::string best_m;
     SegmentResult best;
     for (const auto& m : candidates) {
-        SegmentResult r = runOneSegment(m, prob, cfg_file, probeEvals, seed, runIndex);
+        SegmentResult r = runOneSegment(m, prob, cfg_file, probeEvals, seed, runIndex, center, radius);
         if (r.f < best.f) { best = r; best_m = m; }
     }
     return { best_m, best };
@@ -396,7 +469,7 @@ std::vector<RunOutcome> runOneVariant(const VariantSpec& v,
             // yet, so the initial segment explores the full box exactly like
             // a normal single-method run would).
             bool haveIncumbent = !incumbent_x.empty();
-            if (haveIncumbent) p->pushShrunkBounds(incumbent_x, radius);
+            const Vec* center = haveIncumbent ? &incumbent_x : nullptr;   // box built by SegmentProblem
 
             std::string chosen;
             std::string reason;
@@ -406,16 +479,16 @@ std::vector<RunOutcome> runOneVariant(const VariantSpec& v,
             if (v.policy == "fixed") {
                 chosen = v.fixedMethod;
                 reason = "fixed";
-                committed = runOneSegment(chosen, p.get(), cfg_file, segBudget, seed + 1000ULL * segIdx, r);
+                committed = runOneSegment(chosen, p.get(), cfg_file, segBudget, seed + 1000ULL * segIdx, r, center, radius);
             } else if (v.policy == "round_robin") {
                 chosen = a.methods[segIdx % a.methods.size()];
                 reason = "round_robin";
-                committed = runOneSegment(chosen, p.get(), cfg_file, segBudget, seed + 1000ULL * segIdx, r);
+                committed = runOneSegment(chosen, p.get(), cfg_file, segBudget, seed + 1000ULL * segIdx, r, center, radius);
             } else { // greedy_probe
                 long long probeBudget = std::min(a.probeEvals, remaining / (long long)a.methods.size());
                 if (probeBudget < 1) probeBudget = 1;
                 auto picked = probeAndPick(a.methods, p.get(), cfg_file, probeBudget,
-                                            seed + 1000ULL * segIdx, r);
+                                            seed + 1000ULL * segIdx, r, center, radius);
                 chosen = picked.first;
                 probeEvalsTotal = probeBudget * (long long)a.methods.size();
                 reason = "greedy_probe";
@@ -426,14 +499,13 @@ std::vector<RunOutcome> runOneVariant(const VariantSpec& v,
                 long long contBudget = std::min(segBudget, remainingAfterProbe);
                 if (contBudget > 0) {
                     SegmentResult cont = runOneSegment(chosen, p.get(), cfg_file, contBudget,
-                                                        seed + 1000ULL * segIdx + 1, r);
+                                                        seed + 1000ULL * segIdx + 1, r, center, radius);
                     committed = (cont.f < picked.second.f) ? cont : picked.second;
                 } else {
                     committed = picked.second;
                 }
             }
 
-            if (haveIncumbent) p->popBounds();
 
             // Actual total evaluations spent in this segment slot (probe(s)
             // + continuation, all counted on the shared Problem).

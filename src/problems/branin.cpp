@@ -43,6 +43,7 @@ Branin::Branin()
 
     // Known minimum value (same for all 3 global minima)
     setKnownGlobalOptimum(0.397887);
+    setGlobalOptimumPrecision(5e-7); // f* published as 0.397887: known to +-5e-7
 }
 
 void Branin::init(int dim)
@@ -58,6 +59,7 @@ void Branin::init(int dim)
     // (−π, 12.275), (π, 2.275), (9.42478, 2.475)
     Vec xopt = { -PI, 12.275 };
     setKnownGlobalOptimum(0.397887, xopt);
+    setGlobalOptimumPrecision(5e-7); // f* published as 0.397887: known to +-5e-7
 }
 
 double Branin::evaluate_core(const Vec& x)

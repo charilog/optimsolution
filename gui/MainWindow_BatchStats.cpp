@@ -778,8 +778,8 @@ QString MainWindow::batchMetricTitle() const {
   switch (mode) {
     case BatchMetricMode::BestFinalBestF: return "Best (final best_f)";
     case BatchMetricMode::MeanFinalBestF: return "Mean (final best_f)";
-    case BatchMetricMode::IterationAtBest: return "Iterations at best";
-    case BatchMetricMode::EvalsAtBest: return "Function evaluations at best";
+    case BatchMetricMode::IterationAtBest: return "Iterations to reach f* (own best if f* unknown)";
+    case BatchMetricMode::EvalsAtBest: return "Function evaluations to reach f* (own best if f* unknown)";
   }
   return "Metric";
 }
@@ -1309,6 +1309,50 @@ bool MainWindow::loadBatchCellFromConvergence(const QString& csvPath, BatchCellD
       }
       if (!sts.atEnd()) {
         const QStringList srow = sts.readLine().split(',', Qt::KeepEmptyParts);
+        // Success rate as computed by the CLI against the known optimum
+        // (f - f* <= success_tol, see include/success.h). Summary files that
+        // have the "f_star" column use that definition: an empty
+        // success_rate there means "not defined" (no known f*), shown as
+        // n/a. Older summary files keep the rate computed above from the
+        // convergence trace.
+        {
+          int succCol = -1, fstarCol = -1, tolCol = -1;
+          for (int i = 0; i < scols.size(); ++i) {
+            const QString c = scols[i].trimmed().toLower();
+            if (c == "success_rate") succCol = i;
+            if (c == "f_star") fstarCol = i;
+            if (c == "success_tol") tolCol = i;
+          }
+          if (succCol >= 0 && fstarCol >= 0) {
+            bool okRate = false;
+            const double r = (succCol < srow.size()) ? srow[succCol].trimmed().toDouble(&okRate) : 0.0;
+            out.ratePct = (okRate && std::isfinite(r)) ? r : std::numeric_limits<double>::quiet_NaN();
+          }
+          // "Evals/Iteration at best" used to measure when each run first
+          // reached the best value of THIS method's own runs -- a method
+          // that stalls early in a poor optimum then looked fast. When the
+          // optimum f* is known, it is now measured against the same target
+          // as the success rate, f - f* <= success_tol (NaN for runs that
+          // never reach it).
+          if (fstarCol >= 0 && tolCol >= 0 && fstarCol < srow.size() && tolCol < srow.size()) {
+            bool okF = false, okT = false;
+            const double fstar = srow[fstarCol].trimmed().toDouble(&okF);
+            const double tolv  = srow[tolCol].trimmed().toDouble(&okT);
+            if (okF && okT && std::isfinite(fstar) && std::isfinite(tolv)) {
+              out.hitIter.clear();
+              out.hitEvals.clear();
+              for (auto it = byRun.begin(); it != byRun.end(); ++it) {
+                double hitI = std::numeric_limits<double>::quiet_NaN();
+                double hitE = std::numeric_limits<double>::quiet_NaN();
+                for (const Rec& r : it.value()) {
+                  if (r.best <= fstar + tolv) { hitI = double(r.iter); hitE = double(r.evals); break; }
+                }
+                out.hitIter.push_back(hitI);
+                out.hitEvals.push_back(hitE);
+              }
+            }
+          }
+        }
         if (tcol >= 0 && tcol < srow.size()) {
           bool ok = false;
           const double val = srow[tcol].trimmed().toDouble(&ok);
@@ -1568,7 +1612,7 @@ void MainWindow::updateStatsTableCell(const QString& problemShort, const QString
 
   const QString valueText = hasComputedCell ? fmt(value) : QString();
   const QString meanText = (hasComputedCell && std::isfinite(mean)) ? QString::number(mean, 'g', 15) : QString();
-  const QString rateText = hasComputedCell ? QString::number(int(std::llround(rate))) : QString();
+  const QString rateText = hasComputedCell ? (std::isfinite(rate) ? QString::number(int(std::llround(rate))) : QStringLiteral("n/a")) : QString();
   const QString sdText = hasComputedCell ? fmtSd(sd) : QString();
   const QString timeText = (hasComputedCell && std::isfinite(timePerRun))
                              ? QString::number(timePerRun, 'f', 3)
@@ -1756,7 +1800,7 @@ void MainWindow::rebuildStatsTable() {
 
       const QString valueText = hasComputedCell ? fmt(value) : QString();
       const QString meanText = (hasComputedCell && std::isfinite(mean)) ? QString::number(mean, 'g', 15) : QString();
-      const QString rateText = hasComputedCell ? QString::number(int(std::llround(rate))) : QString();
+      const QString rateText = hasComputedCell ? (std::isfinite(rate) ? QString::number(int(std::llround(rate))) : QStringLiteral("n/a")) : QString();
       const QString sdText = hasComputedCell ? fmtSd(sd) : QString();
       const QString timeText = (hasComputedCell && std::isfinite(timePerRun))
                                  ? QString::number(timePerRun, 'f', 3)
@@ -3872,6 +3916,32 @@ bool MainWindow::loadRunTracesFromConvergenceCsv(
   return parseRunTracesFromConvergenceCsv(csvPath, outRuns, err);
 }
 
+// Reads the success target written by the CLI into the summary CSV that
+// accompanies a convergence CSV (columns f_star / success_tol, see
+// src/main.cpp and include/success.h). false when the file, the columns or
+// the values are missing (older runs, or a problem without known f*).
+static bool readSummarySuccessTarget(const QString& convergenceCsvPath, double& fstar, double& tol) {
+  const QString summaryPath = QString(convergenceCsvPath).replace(
+      QRegularExpression("_convergence\\.csv$", QRegularExpression::CaseInsensitiveOption), "_summary.csv");
+  QFile f(summaryPath);
+  if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) return false;
+  QTextStream ts(&f);
+  const QStringList hdr = ts.readLine().split(',', Qt::KeepEmptyParts);
+  if (ts.atEnd()) return false;
+  const QStringList row = ts.readLine().split(',', Qt::KeepEmptyParts);
+  int cF = -1, cT = -1;
+  for (int i = 0; i < hdr.size(); ++i) {
+    const QString c = hdr[i].trimmed().toLower();
+    if (c == "f_star") cF = i;
+    if (c == "success_tol") cT = i;
+  }
+  if (cF < 0 || cT < 0 || cF >= row.size() || cT >= row.size()) return false;
+  bool okF = false, okT = false;
+  fstar = row[cF].trimmed().toDouble(&okF);
+  tol   = row[cT].trimmed().toDouble(&okT);
+  return okF && okT && std::isfinite(fstar) && std::isfinite(tol) && tol >= 0.0;
+}
+
 // Computes the U-score report and writes uscore_report_<timestamp>.xlsx.
 // Runs on a worker thread (see exportUScoreReport()): it uses only its
 // argument and free functions, never MainWindow state. Returns the line for
@@ -3890,6 +3960,7 @@ static QString computeAndWriteUScoreReport(const QMap<QString, QMap<QString, QSt
   };
   std::vector<ProblemRow> rows;
   QStringList allMethodsSeen; // first-seen order, used as the report's column order
+  int problemsKnownTarget = 0, problemsBestOfRuns = 0;
 
   for (const QString& problemKey : problemKeys) {
     const QMap<QString, QString> methodToCsv = csvPaths.value(problemKey);
@@ -3903,6 +3974,11 @@ static QString computeAndWriteUScoreReport(const QMap<QString, QMap<QString, QSt
     };
     std::vector<MethodTraceSet> traceSets;
     std::vector<double> allFinals; // final best_f of every run of every method on this problem
+    // Known-optimum target (f* + success_tol) reported by every method's
+    // summary CSV; must be present and identical for all of them.
+    bool   haveKnownTarget = true;
+    double knownFstar = 0.0, knownTol = 0.0;
+    bool   firstTarget = true;
 
     for (auto it = methodToCsv.begin(); it != methodToCsv.end(); ++it) {
       const QString methodShort = it.key();
@@ -3917,6 +3993,18 @@ static QString computeAndWriteUScoreReport(const QMap<QString, QMap<QString, QSt
       for (const auto& trace : runs) {
         if (!trace.empty()) allFinals.push_back(trace.back().bestF);
       }
+      {
+        double fs = 0.0, tl = 0.0;
+        if (!readSummarySuccessTarget(csvPath, fs, tl)) {
+          haveKnownTarget = false;
+        } else if (firstTarget) {
+          knownFstar = fs; knownTol = tl; firstTarget = false;
+        } else if (std::fabs(fs - knownFstar) > 1e-12 * std::max(1.0, std::fabs(knownFstar))) {
+          haveKnownTarget = false;   // inconsistent f* between methods: do not trust it
+        } else {
+          knownTol = std::max(knownTol, tl);
+        }
+      }
       traceSets.push_back(MethodTraceSet{methodShort, std::move(runs)});
       if (!allMethodsSeen.contains(methodShort)) {
         allMethodsSeen << methodShort;
@@ -3927,8 +4015,23 @@ static QString computeAndWriteUScoreReport(const QMap<QString, QMap<QString, QSt
       continue;
     }
 
+    // BUGFIX (target): the target used to be the best value found by ANY
+    // run of ANY method, within 1e-9 relative -- so practically only that
+    // single best run (plus exact ties) counted as "reaching the target"
+    // and the "speed" part of the U-score never came into play. As in the
+    // CEC 2025 accuracy-and-speed comparison, the target is now the known
+    // optimum: f - f* <= success_tol (the same criterion as the success
+    // rate). Only problems without a known f* (or older runs without the
+    // f_star column) fall back to the best value of all runs.
     double target = 0.0, tol = 0.0;
-    computeSharedTarget(allFinals, target, tol);
+    if (haveKnownTarget && !firstTarget) {
+      target = knownFstar;
+      tol = knownTol;
+      ++problemsKnownTarget;
+    } else {
+      computeSharedTarget(allFinals, target, tol);
+      ++problemsBestOfRuns;
+    }
 
     std::vector<MethodTrials> methods;
     methods.reserve(traceSets.size());
@@ -3990,6 +4093,10 @@ static QString computeAndWriteUScoreReport(const QMap<QString, QMap<QString, QSt
   aboutGrid.push_back({});
   aboutGrid.push_back({QVariant(QString("Per problem: higher U-score = better; rank 1 = best algorithm on that problem."))});
   aboutGrid.push_back({QVariant(QString("Overall: RS = sum of per-problem ranks; lower RS = better; Ranking 1 = best."))});
+  aboutGrid.push_back({QVariant(QString(
+      "Target: f - f* <= success_tol (known optimum) on %1 problem(s); best value of all runs "
+      "(tolerance 1e-9 relative) on %2 problem(s) without a known f*.")
+      .arg(problemsKnownTarget).arg(problemsBestOfRuns))});
   aboutGrid.push_back({});
   aboutGrid.push_back({QVariant(QString("Generated: %1")
       .arg(QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm:ss")))});

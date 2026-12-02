@@ -702,7 +702,15 @@ void ARQ2::stepIDE(){
     if (g_ > gmax_) g_ = gmax_;
 
     sortByFitness();
-    std::vector<Vec> Q(N, Vec(D));
+    // BUGFIX (origin pull, found by the integrity audit in SPARQ, which shares
+    // this step): Q used to start as N ZERO vectors. With fewer than four other
+    // individuals (population = 4 in the cfg) the mutation below was skipped,
+    // Q[i] stayed zero and the crossover copied its zero coordinates into the
+    // trial, i.e. towards the ORIGIN of the coordinates. Q now starts as a copy
+    // of the population, and with fewer than four other individuals the donors
+    // are drawn with replacement from those available. With the default
+    // population (100) nothing changes.
+    std::vector<Vec> Q(X_);
     std::vector<double> QF(N, std::numeric_limits<double>::infinity());
 
     double IDEps = 0.1 + 0.9 * std::pow(10.0, 5.0 * ((double)g_ / (double)gmax_ - 1.0));
@@ -711,7 +719,11 @@ void ARQ2::stepIDE(){
     for (int i = 0; i < N; ++i) {
         std::vector<int> idx;
         sampleDistinctExcluding(N, 4, {i}, idx);
-        if ((int)idx.size() < 4) continue;
+        if (idx.empty()) continue;             // N == 1: Q[i] stays X_[i]
+        {
+            const int nd = (int)idx.size();
+            while ((int)idx.size() < 4) idx.push_back(idx[randInt(0, nd - 1)]);
+        }
         int o  = idx[0];
         int r1 = idx[1];
         int r2 = idx[2];

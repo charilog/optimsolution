@@ -41,5 +41,8 @@ std::unique_ptr<MOOOptimizer> makeMultiObjectiveMethod(const std::string& name);
 
 std::vector<std::string> listProblemNames();
 std::vector<std::string> listMethodNames();
+// Ablation variants of the integrity audit (<m>_ti, <m>_cr): accepted by
+// makeMethod() but not part of listMethodNames().
+std::vector<std::string> listAblationVariantNames();
 
 } // namespace optimsolution

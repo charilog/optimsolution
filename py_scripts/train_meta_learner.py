@@ -166,7 +166,9 @@ def run_lopo(data: pd.DataFrame, feature_cols: list, ranked_df: pd.DataFrame,
 
     X_full = data[feature_cols].copy()
     X_full = X_full.replace([np.inf, -np.inf], np.nan)
-    X_full = X_full.fillna(X_full.median(numeric_only=True))
+    # Missing values are filled inside each fold with the medians of that
+    # fold's TRAINING problems only (filling them with medians over all rows,
+    # as before, let the held-out problem leak into its own training data).
 
     unique_problems = sorted(set(problems))
     results = []
@@ -179,7 +181,9 @@ def run_lopo(data: pd.DataFrame, feature_cols: list, ranked_df: pd.DataFrame,
         train_mask = problems != held_out
         test_mask = problems == held_out
 
-        X_train, X_test = X_full[train_mask].values, X_full[test_mask].values
+        fold_med = X_full[train_mask].median(numeric_only=True)
+        X_train = X_full[train_mask].fillna(fold_med).fillna(0.0).values
+        X_test = X_full[test_mask].fillna(fold_med).fillna(0.0).values
         if use_scaling:
             scaler = StandardScaler()
             X_train = scaler.fit_transform(X_train)

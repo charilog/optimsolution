@@ -1,5 +1,6 @@
 #pragma once
 
+#include "capped_problem.h"
 #include <random>
 #include <chrono>
 #include <iostream>
@@ -7,7 +8,8 @@
 #include <limits>
 #include <utility>
 #include <string>
-#include <cctype>   
+#include <cctype>
+#include <sstream>
 
 #include "problem.h"
 #include "stop.h"
@@ -25,6 +27,15 @@ namespace optimsolution
         long long evals{0};
         double seconds{0.0};
         int iters{0};
+        // Evaluations used when best_f first reached the success target (see
+        // Optimizer::setSuccessTarget()), measured at the end of the
+        // iteration in which it happened; -1 = target never reached or no
+        // target set.
+        long long hitEvals{-1};
+        // How many local searches actually ran in this run (in-run, i.e.
+        // local_rate, and end-of-run refinement).
+        long long inrunLocalSearches{0};
+        long long endLocalSearches{0};
     };
 
     class Optimizer
@@ -89,6 +100,16 @@ namespace optimsolution
         void setTermination(const TerminationOptions &t) { topt_ = t; }
         void setInitOptions(const InitOptions &io)       { initopt_ = io; }
 
+        // Success target (f* + success_tol, see include/success.h). When set,
+        // run() records in Result::hitEvals the evaluations used by the end of
+        // the iteration in which best_f first reached it. Purely a
+        // measurement: it never changes how a method searches or stops.
+        void setSuccessTarget(bool enabled, double target)
+        {
+            has_success_target_ = enabled;
+            success_target_     = target;
+        }
+
         // method-specific options (e.g.: [de], [bho], [nm], [lbfgs]...)
         virtual void configure(const MethodConfig &) {}
 
@@ -134,16 +155,21 @@ namespace optimsolution
         {
             stop_.configure(topt_, pop_);
             profiler_.startRun(prob_ ? prob_->calls() : 0);
+            hit_evals_ = -1;
+            ls_inrun_calls_ = 0;
+            ls_end_calls_ = 0;
+            printed_any_ = false;
 
             init();
             // Snapshot the population right after initialization, before any
             // population-size-reduction schedule can shrink it. This is the
             // value that should be reported as "the population used", for
-            // methods (jSO, mLSHADE-RL, NL-SHADE-LBC, LM-CMA-ES, SFCDE, ...)
+            // methods (jSO, mLSHADE-RL, NL-SHADE-LBC, LM-CMA-ES, ...)
             // that only resolve their literature-recommended, dimension-
             // dependent default inside init() rather than in configure().
             init_population_ = pop_;
             logLandscapePoint();
+            recordSuccessHit();
 
             while (!terminated())
             {
@@ -151,6 +177,7 @@ namespace optimsolution
                 one_iteration();
                 profiler_.endIter(prob_ ? prob_->calls() : 0);
                 logLandscapePoint();
+                recordSuccessHit();
                 if (terminated()) break;
             }
 
@@ -159,7 +186,38 @@ namespace optimsolution
             // the main budget; see localSearch() below.
             in_end_phase_ = true;
             end();
+            // BUGFIX (end-of-run refinement silently skipped): a handful of
+            // methods (arq, arq2, sparq, ...) have no end() code
+            // for it, so end_local_refine = 1 did nothing for them while the
+            // run summary still reported "Local search (in-end): lbfgs". When
+            // the refinement is enabled for this method (see
+            // setEndLocalFromGlobal()) and its own end() did not run one, it
+            // is applied here, once, to the final best point -- exactly what
+            // the other methods do in their end().
+            if (final_local_enabled_ && !final_local_method_.empty() &&
+                ls_end_calls_ == 0 && prob_ && !best_x_.empty())
+            {
+                auto res = localSearch(final_local_method_, best_x_);
+                if (!res.first.empty() && std::isfinite(res.second) && res.second < best_f_)
+                {
+                    best_f_ = res.second;
+                    best_x_ = res.first;
+                }
+            }
             in_end_phase_ = false;
+            recordSuccessHit();
+
+            // BUGFIX (convergence trace one step behind): some methods (bho,
+            // psao, sao, ...) improved best_f after their last progress line,
+            // so the last value of *_convergence.csv -- which the GUI batch
+            // tables use as the run's result -- was worse than the value the
+            // run actually returned. One closing line is written whenever the
+            // last line does not show the final best_f / evaluation count.
+            if (prob_ && (!printed_any_ || !(last_print_f_ == best_f_) ||
+                          last_print_evals_ != prob_->calls()))
+            {
+                printBest();
+            }
 
             profiler_.endRun(prob_ ? prob_->calls() : 0);
 
@@ -169,6 +227,9 @@ namespace optimsolution
             r.evals  = (prob_ ? prob_->calls() : 0);
             r.seconds= profiler_.runSeconds();
             r.iters  = iters_;
+            r.hitEvals = hit_evals_;
+            r.inrunLocalSearches = ls_inrun_calls_;
+            r.endLocalSearches   = ls_end_calls_;
             return r;
         }
 
@@ -210,16 +271,45 @@ namespace optimsolution
         
         void printBest() const
         {
-            const long long evals_now = prob_ ? prob_->calls() : 0;
+            emitProgressLine(iters_, prob_ ? prob_->calls() : 0, best_f_);
+        }
+
+        // One progress line "[Run r | iter i | evals e] best_f = f". These
+        // lines are parsed into *_convergence.csv, whose last value per run is
+        // what the GUI batch tables (Value/Mean/SD, rankings, Wilcoxon) use.
+        //
+        // BUGFIX (precision): f used to be written as std::fixed with 12
+        // decimals, so every value below 5e-13 became 0 (a method reaching
+        // 1e-30 tied with one stopping at 1e-13) and other values kept only 12
+        // decimals. f is now written with 15 significant digits, in
+        // scientific notation when needed, formatted in a private buffer so
+        // that the stream's own flags are left untouched (std::fixed used to
+        // stick to std::cout after the first progress line).
+        void emitProgressLine(int iter, long long evals, double f) const
+        {
+            std::ostringstream fs;
+            fs << std::setprecision(15) << f;
             std::ostream& os = *out_;
             os << "[";
             if (run_index_ >= 0) {
                 os << "Run " << (run_index_ + 1) << " | ";
             }
-            os << "iter " << iters_
-               << " | evals " << evals_now
-               << "] best_f = " << std::setprecision(12) << std::fixed
-               << best_f_ << "\n";
+            os << "iter " << iter
+               << " | evals " << evals
+               << "] best_f = " << fs.str() << "\n";
+            printed_any_      = true;
+            last_print_f_     = f;
+            last_print_evals_ = evals;
+        }
+
+        // See setSuccessTarget(): first time best_f reaches the target.
+        void recordSuccessHit()
+        {
+            if (has_success_target_ && hit_evals_ < 0 && prob_ &&
+                std::isfinite(best_f_) && best_f_ <= success_target_)
+            {
+                hit_evals_ = prob_->calls();
+            }
         }
 
         // Appends one row (run,iter,evals,best_f,x1,x2) to the landscape stream, if set
@@ -240,8 +330,10 @@ namespace optimsolution
             for (auto &c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
             if (s.empty() || s == "none" || s == "off" || s == "0")
             {
+                // No local search: report x0's value without spending an
+                // evaluation beyond the budget.
                 double f = std::numeric_limits<double>::infinity();
-                if (prob_) f = prob_->evaluate(x0);
+                if (prob_ && (in_end_phase_ || prob_->calls() < max_evals_)) f = prob_->evaluate(x0);
                 return { x0, f };
             }
             // BUGFIX: in-run local searches (local_rate > 0) used to run with no
@@ -262,7 +354,17 @@ namespace optimsolution
 #pragma omp critical(optimsolution_local_search)
 #endif
             {
-                res = runLocalSearch(localName, prob_, rng_, x0, -1, cap);
+                if (cap > 0) {
+                    // Hard cap (see include/capped_problem.h): the search
+                    // cannot overshoot the budget inside one iteration.
+                    CappedProblem capped(prob_, cap);
+                    res = runLocalSearch(localName, &capped, rng_, x0, -1, cap);
+                } else {
+                    res = runLocalSearch(localName, prob_, rng_, x0, -1, cap);
+                }
+                // Counted so that the run summary reports what really ran
+                // (some methods have no in-run local search at all).
+                if (in_end_phase_) ++ls_end_calls_; else ++ls_inrun_calls_;
             }
             return res;
         }
@@ -303,6 +405,20 @@ namespace optimsolution
 
         // --- optional landscape trajectory log sink (never owned) ---
         std::ostream* landscape_os_{nullptr};
+
+        // --- success target / hitting time (see setSuccessTarget()) ---
+        bool        has_success_target_{false};
+        double      success_target_{0.0};
+        long long   hit_evals_{-1};
+
+        // --- local searches actually run in the current run ---
+        long long   ls_inrun_calls_{0};
+        long long   ls_end_calls_{0};
+
+        // --- last progress line written (see emitProgressLine()) ---
+        mutable bool      printed_any_{false};
+        mutable double    last_print_f_{0.0};
+        mutable long long last_print_evals_{-1};
     };
 
 } // namespace optimsolution

@@ -4,10 +4,16 @@
 
 namespace optimsolution {
 
+// Penalty weight. BUGFIX: it was 1e6; with a quadratic penalty the best
+// penalized point then lay clearly OUTSIDE the feasible region (pressure
+// vessel: violation 3.6e-3 and f = 5864.7 < f* = 5885.3; speed reducer 6.9e-4;
+// three-bar truss 6.6e-5), so the "best" results were infeasible designs.
+// With 1e12 the best penalized point is feasible to ~1e-9 and equals the
+// known optimum.
 WeldedBeam::WeldedBeam()
     : P_(6000.0), L_(14.0), E_(30.0e6), G_(12.0e6),
       tau_max_(13600.0), sigma_max_(30000.0), delta_max_(0.25),
-      w_pen_(1.0e6)
+      w_pen_(1.0e12)
 {
     setName("weldedbeam");
     setFullName("Welded Beam Design");
@@ -15,7 +21,8 @@ WeldedBeam::WeldedBeam()
     setSeparability("non-separable");
     setCategory("mechanical engineering design benchmark");
 
-    setKnownGlobalOptimum(1.72485);
+    setKnownGlobalOptimum(1.695247165);
+    setGlobalOptimumPrecision(1e-9);
 }
 
 void WeldedBeam::init(int /*dim*/) {
@@ -25,11 +32,29 @@ void WeldedBeam::init(int /*dim*/) {
     Vec hi = {2.0, 10.0, 10.0, 2.0};
     setBounds(lo, hi);
 
-    Vec xopt = {0.2057, 3.4705, 9.0366, 0.2057};
-    setKnownGlobalOptimum(1.72485, xopt);
+    // CORRECTION: f* used to be 1.72485 at (0.2057, 3.4705, 9.0366, 0.2057), the optimum of a DIFFERENT welded-beam variant; with the deflection 4PL^3/(E b t^3) and the buckling load of this implementation the optimum is 1.695247165 (verified: lsrtde/jso/de, feasible to 1e-12) -- the value usually reported for this variant.
+
+    Vec xopt = {0.205729639788, 3.25312004071, 9.03662391036, 0.205729639786};
+    setKnownGlobalOptimum(1.695247165, xopt);
+    setGlobalOptimumPrecision(1e-9);
 }
 
+// The penalized objective (see evaluateParts()).
 double WeldedBeam::evaluate_core(const Vec& x) {
+    double v = 0.0;
+    return evaluateParts(x, v);
+}
+
+// Largest (normalized) violation of the original constraints at x, i.e. the
+// largest term of the penalty; 0 = feasible. Counts no evaluation.
+double WeldedBeam::constraintViolation(const Vec& x) {
+    double v = 0.0;
+    evaluateParts(x, v);
+    return v;
+}
+
+double WeldedBeam::evaluateParts(const Vec& x, double& maxViol) const {
+    maxViol = 0.0;
     const double h = clampd(x[0], 0.1, 2.0);
     const double l = clampd(x[1], 0.1, 10.0);
     const double t = clampd(x[2], 0.1, 10.0);
@@ -66,13 +91,14 @@ double WeldedBeam::evaluate_core(const Vec& x) {
     auto pos = [](double v) { return v > 0.0 ? v : 0.0; };
 
     double penalty = 0.0;
-    penalty += std::pow(pos(tau - tau_max_)   / tau_max_,   2.0);
-    penalty += std::pow(pos(sigma - sigma_max_) / sigma_max_, 2.0);
-    penalty += std::pow(pos(h - b) / 2.0,                    2.0);
-    penalty += std::pow(pos(cost - 5.0) / 5.0,                2.0);
-    penalty += std::pow(pos(0.125 - h) / 0.125,               2.0);
-    penalty += std::pow(pos(delta - delta_max_) / delta_max_, 2.0);
-    penalty += std::pow(pos(P_ - Pc) / P_,                    2.0);
+    auto addV = [&](double v) { penalty += v * v; if (v > maxViol) maxViol = v; };
+    addV(pos(tau - tau_max_)   / tau_max_);
+    addV(pos(sigma - sigma_max_) / sigma_max_);
+    addV(pos(h - b) / 2.0);
+    addV(pos(cost - 5.0) / 5.0);
+    addV(pos(0.125 - h) / 0.125);
+    addV(pos(delta - delta_max_) / delta_max_);
+    addV(pos(P_ - Pc) / P_);
 
     double f = cost + w_pen_ * penalty;
     if (!std::isfinite(f)) f = 1e12;

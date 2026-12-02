@@ -16,8 +16,9 @@ namespace optimsolution {
  * No inequality constraints beyond the box bounds.
  *
  * Domain: 12<=xi<=60 for all i.
- * Known best (literature): f* ~= 2.7e-12 at x* = (19, 16, 43, 49)
- *   (or any permutation/scaling giving the same gear ratio).
+ * Optimum of this continuous relaxation: f* = 0 (any x with
+ *   x0*x1/(x2*x3) = 1/6.931). The integer version's best is 2.7e-12 at
+ *   x* = (19, 16, 43, 49).
  */
 class GearTrain : public Problem {
 public:

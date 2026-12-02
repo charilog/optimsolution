@@ -21,8 +21,8 @@ namespace optimsolution {
  *
  * Domain: 2.6<=x0<=3.6, 0.7<=x1<=0.8, 17<=x2<=28, 7.3<=x3<=8.3,
  *         7.3<=x4<=8.3, 2.9<=x5<=3.9, 5.0<=x6<=5.5.
- * Known best (literature): f* ~= 2994.47 at
- *   x* ~= (3.5, 0.7, 17, 7.3, 7.7153, 3.3505, 5.2867).
+ * Optimum of this formulation: f* = 2994.471065 at
+ *   x* ~= (3.5, 0.7, 17, 7.3, 7.7153, 3.3502, 5.2867).
  *
  * NOTE: see weldedbeam.h for a discussion of an apparent objective-value
  * swap between this problem and Welded Beam Design in the source paper's
@@ -36,9 +36,12 @@ public:
 
 protected:
     double evaluate_core(const Vec& x) override;  // penalized objective
+    bool   hasConstraints() const override { return true; }
+    double constraintViolation(const Vec& x) override;  // 0 = feasible
     void   gradient_core(const Vec& x, Vec& g) override; // numeric forward diffs
 
 private:
+    double evaluateParts(const Vec& x, double& maxViol) const;  // objective + violation
     double w_pen_;
 
     static inline double clampd(double v, double lo, double hi) {

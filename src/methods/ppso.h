@@ -91,6 +91,7 @@ private:
     Vec    global_best_x_;
     double global_best_f_{std::numeric_limits<double>::infinity()};
     bool   hard_stop_now_{false};       // When true, freezes everything and feeds a stable snapshot.
+    bool   budget_checks_{true};        // false only while islands run in parallel (see one_iteration())
 
 private:
     inline double clamp(double v, double lo, double hi) const {

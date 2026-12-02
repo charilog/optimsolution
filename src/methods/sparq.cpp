@@ -1133,7 +1133,16 @@ void SPARQ::stepIDE() {
     if (g_ > gmax_) g_ = gmax_;
 
     sortByFitness();
-    std::vector<Vec> Q(N, Vec(D));
+    // BUGFIX (origin pull, found by the integrity audit): Q used to start as
+    // N ZERO vectors. When fewer than four other individuals exist (the
+    // population shrinks to Nmin = 4 at the end of the run), the mutation
+    // below was skipped and Q[i] stayed zero; the crossover then copied its
+    // zero coordinates into the trial, so the method evaluated points at, or
+    // with coordinates at, the ORIGIN of the coordinates (the global optimum
+    // of every unshifted benchmark). Q now starts as a copy of the
+    // population, and with fewer than four other individuals the donors are
+    // drawn with replacement from those available.
+    std::vector<Vec> Q(X_);
     std::vector<double> QF(N, std::numeric_limits<double>::infinity());
 
     double IDEps = 0.1 + 0.9 * std::pow(10.0, 5.0 * ((double)g_ / (double)gmax_ - 1.0));
@@ -1144,12 +1153,15 @@ void SPARQ::stepIDE() {
         std::vector<int> cand;
         cand.reserve(N - 1);
         for (int k = 0; k < N; ++k) if (k != i) cand.push_back(k);
-        if ((int)cand.size() < 4) continue;
-        // shuffle-pick 4
-        for (int pass = 0; pass < 4; ++pass) {
+        if (cand.empty()) continue;            // N == 1: Q[i] stays X_[i]
+        // shuffle-pick 4 distinct when possible; otherwise fill with
+        // random picks (with replacement) from the available individuals
+        const int nd = std::min(4, (int)cand.size());
+        for (int pass = 0; pass < nd; ++pass) {
             int r = randInt(pass, (int)cand.size() - 1);
             std::swap(cand[pass], cand[r]);
         }
+        while ((int)cand.size() < 4) cand.push_back(cand[randInt(0, nd - 1)]);
         int o = cand[0], r1 = cand[1], r2 = cand[2], r3 = cand[3];
 
         const Vec& xo  = X_[o];
@@ -1639,7 +1651,7 @@ void SPARQ::elitePolish() {
         if (std::isfinite(evo_eff) && pol_eff < evo_eff) {
             // FIX: on problems where the DE core is already the more
             // productive investment (e.g. potential, polyphase — both
-            // showed small but real Value/Mean gaps vs. plain arq3), a short
+            // showed small but real Value/Mean gaps vs. its predecessor ARQ3), a short
             // 32-iteration cooldown let polish come right back and keep
             // skimming a percent or two of budget the core could have used
             // instead. Doubling the penalty gives the core a longer,
@@ -1943,9 +1955,9 @@ void SPARQ::one_iteration() {
     // seed, because injecting a polished point into the population disturbs
     // the DE core's own SHADE/eigen-crossover dynamics slightly differently
     // depending on the exact iteration it lands on (chaotic sensitivity).
-    // Since arq3's ORIGINAL no_improve_-based trigger is already proven
+    // Since the ORIGINAL no_improve_-based trigger is already proven
     // excellent there, above this boundary the trigger reverts to the
-    // untouched original behavior — byte-for-byte matching arq3 — while
+    // untouched original behavior — byte-for-byte matching the predecessor ARQ3 — while
     // D<=150 problems (hydrothermal, ded1, eld4/5, ...) keep the fix that
     // measurably helps them.
     const int D_guard = prob_ ? prob_->dimension() : 0;

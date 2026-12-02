@@ -363,10 +363,25 @@ void PSIOA::one_iteration(){
     for (int k=0;k<islands_; ++k) gbest_prev[k] = isl_[k].gbest_f;
 
     // --- SPORULATION + GERMINATION per island ---
+    // BUGFIX (reproducibility): the islands used to run in parallel while
+    // each of them checked the SHARED evaluation counter after every
+    // evaluation. When the budget ran out during a sweep, which island
+    // stopped where depended on thread timing, so the same seed gave
+    // different results from run to run and between parallel_runs = 0 / 1.
+    // The islands now run in parallel only when the remaining budget
+    // certainly covers the whole sweep (no budget checks are needed then, so
+    // the result is exactly the serial one) and without in-run local search
+    // (which uses the shared RNG); otherwise this sweep runs serially in
+    // island order with the usual budget checks.
+    long long need = 0;   // at most one spore per member and sweep
+    for (int k=0;k<islands_; ++k) if (!island_done_[k]) need += (long long)isl_[k].X.size();
+    const bool par = use_openmp_ && islands_ > 1 && local_rate_ <= 0.0
+                     && (max_evals_ - prob_->calls()) >= need;
+    budget_checks_ = !par;
 #ifdef _OPENMP
     int nthreads = threads_>0 ? threads_ : omp_get_max_threads();
-    if (!use_openmp_) nthreads = 1;
-    #pragma omp parallel for num_threads(nthreads) if(use_openmp_) schedule(static)
+    if (!par) nthreads = 1;
+    #pragma omp parallel for num_threads(nthreads) if(par) schedule(static)
     for (int k=0;k<islands_; ++k){
 #else
     for (int k=0;k<islands_; ++k){
@@ -383,6 +398,10 @@ void PSIOA::one_iteration(){
         // sporulation: for each individual, with prob p_spor -> produce a spore
         std::uniform_real_distribution<double> U01(0.0,1.0);
         for (int i=0;i<n; ++i){
+            // BUGFIX (budget): also checked BEFORE the evaluation; with the
+            // check after it alone, every island after the one that used the
+            // last evaluation still made one (found by --audit).
+            if (budget_checks_ && prob_->calls() >= max_evals_) break;
             if (U01(S.rng) < S.p_spor){
                 Vec sp = make_spore_(S, S.X[i]);
                 double fs = eval(sp);
@@ -416,14 +435,15 @@ void PSIOA::one_iteration(){
                         }
                     }
                 }
-                if (prob_->calls() >= max_evals_) break;
+                if (budget_checks_ && prob_->calls() >= max_evals_) break;
             }
-            if (prob_->calls() >= max_evals_) break;
+            if (budget_checks_ && prob_->calls() >= max_evals_) break;
         }
 
         // Adaptation based on avg_f trend
         adapt_controls_(S, avg_f, S.last_avg_f);
     }
+    budget_checks_ = true;
 
     // update globals, plateau timestamps
     for (int k=0;k<islands_; ++k){

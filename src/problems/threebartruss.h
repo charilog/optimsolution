@@ -17,7 +17,7 @@ namespace optimsolution {
  *   g3 = 1/(x0+sqrt(2)*x1) * P - sigma
  *
  * Domain: 1e-4<=x0,x1<=1.
- * Known best (literature): f* ~= 263.8958 at x* ~= (0.78867, 0.40902).
+ * Optimum: f* = 263.8958434 at x* ~= (0.78868, 0.40825).
  */
 class ThreeBarTruss : public Problem {
 public:
@@ -26,9 +26,12 @@ public:
 
 protected:
     double evaluate_core(const Vec& x) override;  // penalized objective
+    bool   hasConstraints() const override { return true; }
+    double constraintViolation(const Vec& x) override;  // 0 = feasible
     void   gradient_core(const Vec& x, Vec& g) override; // numeric forward diffs
 
 private:
+    double evaluateParts(const Vec& x, double& maxViol) const;  // objective + violation
     double l_, P_, sigma_;
     double w_pen_;
 

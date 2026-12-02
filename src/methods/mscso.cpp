@@ -155,6 +155,10 @@ void MSCSO::one_iteration() {
     std::shuffle(idx.begin(), idx.end(), rng_);
 
     for (int w = 0; w < nwarn; ++w) {
+        // BUGFIX (budget): checked BEFORE the evaluation as well -- the
+        // previous loop may already have used the last evaluation, and the
+        // check after eval() alone let one more through (found by --audit).
+        if (prob_->calls() >= max_evals_) break;
         const int i = idx[w];
         std::vector<double> xcand(D);
 

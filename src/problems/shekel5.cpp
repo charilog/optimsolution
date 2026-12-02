@@ -20,8 +20,12 @@ void Shekel5::init(int /*dim*/) {
     setBounds(lo, hi);
 
     // global minimizer x* = (4,4,4,4), f* ≈ -10.1532
-    Vec xopt(4, 4.0);
-    setKnownGlobalOptimum(-10.1532, xopt);
+    // CORRECTION: f* was the rounded -10.1532; shekel7 (-10.4028) was even
+    // above the true minimum, so runs ended "below the optimum". Exact
+    // minimum (Nelder-Mead + L-BFGS from (4,4,4,4)):
+    Vec xopt = {4.0000371528, 4.0001332766, 4.0000371528, 4.0001332766};
+    setKnownGlobalOptimum(-10.153199679058229, xopt);
+    setGlobalOptimumPrecision(1e-12);
 }
 
 double Shekel5::evaluate_core(const Vec& x) {

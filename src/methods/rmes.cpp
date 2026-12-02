@@ -1,5 +1,6 @@
 #include "rmes.h"
 #include <numeric>
+#include "init.h"
 #include <limits>
 
 namespace optimsolution {
@@ -90,6 +91,18 @@ void RmES::init() {
     for (int j = 0; j < D; ++j) {
         const double lo = L[j], hi = U[j];
         if (std::isfinite(lo) && std::isfinite(hi)) { mean_[j] = 0.5*(lo+hi); avg_range += (hi-lo); ++counted; }
+    }
+    // BUGFIX (centre bias): the mean used to start at the CENTRE of the box,
+    // where many classical benchmarks (sphere, rastrigin, ackley, ...) have
+    // their optimum -- this method then evaluated the global optimum with its
+    // very first samples (rastrigin, D=10: f = 0 within 200 evaluations).
+    // The mean is now one point drawn with the [init] options (a different
+    // start for every run seed), like the other methods' initial population.
+    {
+        Initializer initSampler;
+        initSampler.configure(initopt_);
+        auto X0 = initSampler.samplePopulation(*prob_, rng_, 1);
+        if (!X0.empty() && (int)X0[0].size() == D) mean_ = X0[0];
     }
     avg_range = (counted > 0) ? avg_range / counted : 10.0;
     sigma_ = sigma0_ * avg_range;
@@ -190,6 +203,14 @@ void RmES::one_iteration() {
 
         s_ = (1.0 - c_s_) * s_ + c_s_ * (q - q_star_);
         sigma_ *= std::exp(s_ / d_sigma_);
+        // BUGFIX (found by the integrity audit): after convergence the step
+        // size kept shrinking until it underflowed to exactly 0; the path
+        // update above then divided 0 by 0, the samples became NaN and
+        // ensureBounds() repaired every NaN coordinate to the CENTRE of the
+        // box -- millions of evaluations exactly at the box centre, which is
+        // the optimum of sphere/rastrigin/... and looked like centre bias.
+        // The step size is now kept at the smallest positive double.
+        if (!(sigma_ >= std::numeric_limits<double>::min())) sigma_ = std::numeric_limits<double>::min();
     }
 
     // --- multiple evolution-path snapshot memory (Rm-ES specific) ---

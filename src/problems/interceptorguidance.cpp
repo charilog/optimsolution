@@ -64,7 +64,7 @@ InterceptorGuidance::InterceptorGuidance()
       m2_extra_rugged_weight_(0.0), m2_extra_rugged_freq_(0.0),
       base_fuel_weight_(0.0), fuel_burn_gain_(0.0), fuel_burn_quad_(0.0),
       fuel_burn_ripple_weight_(0.0), fuel_burn_ripple_freq_(0.0),
-      fuel_init_(0.0), overrun_weight_(0.0), corridor_weight_(0.0), corridor_slack_(0.0),
+      fuel_init_(0.0), overrun_weight_(0.0), corridor_weight_(0.0), corridor_slack_(0.0), m3_corridor_norm_dim_(0.0),
       D0_base_(0.0), width_base_(0.0), D0_mech_(0.0), width_mech_(0.0),
       config_{true, true, true},
       config_loaded_(false),
@@ -288,7 +288,12 @@ InterceptorGuidance::Outcome InterceptorGuidance::simulate(const Vec& x) const
                 const double required = fuel_init_ * (1.0 - corridor_slack_ * tau);
                 if (fuel < required) {
                     const double gap = required - fuel;
-                    o.corridor_cost += corridor_weight_ * gap * gap;
+                    // Normalization ablation (m3_corridor_norm_dim > 0): the sum over
+                    // the D-1 stages is scaled by norm_dim/D, so that its magnitude no
+                    // longer grows with D and equals the original one at D = norm_dim.
+                    const double corridor_scale = (m3_corridor_norm_dim_ > 0.0)
+                        ? m3_corridor_norm_dim_ / static_cast<double>(D) : 1.0;
+                    o.corridor_cost += corridor_weight_ * gap * gap * corridor_scale;
                 }
             }
         }
@@ -443,6 +448,7 @@ void InterceptorGuidance::load_config()
     // close to fuel_init_ throughout, so even brief, modest deviation now
     // produces a real corridor penalty.
     corridor_slack_  = 0.06;
+    m3_corridor_norm_dim_ = 0.0;   // 0 = original M3 (corridor summed over the stages); >0 = normalization ablation
 
     // Difficulty-onset pivots (dimension). Baseline mechanisms (coupling +
     // ruggedness, always on) ramp up around D0_base_; the M1/M2/M3 EXTRA
@@ -509,6 +515,7 @@ void InterceptorGuidance::load_main_config_overrides()
 
         else if (key == "m1_extra_couple_weight")  m1_extra_couple_weight_  = dval;
         else if (key == "m1_extra_couple_rho")     m1_extra_couple_rho_     = dval;
+        else if (key == "m1_extra_couple_freq")    m1_extra_couple_freq_    = dval;
         else if (key == "m1_extra_terminal_weight") m1_extra_terminal_weight_ = dval;
 
         else if (key == "m2_extra_rugged_weight") m2_extra_rugged_weight_ = dval;
@@ -524,6 +531,7 @@ void InterceptorGuidance::load_main_config_overrides()
         else if (key == "overrun_weight")  overrun_weight_  = dval;
         else if (key == "corridor_weight") corridor_weight_ = dval;
         else if (key == "corridor_slack")  corridor_slack_  = dval;
+        else if (key == "m3_corridor_norm_dim") m3_corridor_norm_dim_ = dval;
 
         else if (key == "d0_base")    D0_base_    = dval;
         else if (key == "width_base") width_base_ = dval;

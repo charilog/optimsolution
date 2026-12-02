@@ -5,101 +5,90 @@
 
 using namespace optimsolution;
 
-void StopController::configure(const TerminationOptions& to, int population){
-    opt_ = to; NP_ = population; reset();
+void StopController::configure(const TerminationOptions& to, int /*population*/){
+    opt_ = to;
+    reset();
 }
+
 void StopController::reset(){
-    iter_ = 0; stableCount_ = 0;
-    last_best_ = last_worst_ = last_sumTop_ = last_sumBot_ = last_range_ = 0.0;
-    last_impr_best_ = last_impr_worst_ = 0.0;
-    last_var_ = last_var_at_improvement_ = 0.0;
-    global_best_ = std::numeric_limits<double>::infinity();
+    bss_.clear(); wss_.clear(); tss_.clear(); boss_.clear(); srs_.clear(); irs_.clear();
+    irs_has_prev_ = false;
+    irs_prev_best_ = irs_prev_worst_ = 0.0;
+    dbox_.clear();
 }
-double StopController::variance_(const std::vector<double>& fx) const{
-    if (fx.size()<2) return 0.0;
-    double m = std::accumulate(fx.begin(), fx.end(), 0.0)/fx.size();
-    double acc=0.0; for(double v:fx){ double d=v-m; acc+=d*d; }
-    return acc/(fx.size()-1);
-}
-bool StopController::checkBSS(double cur_best){
-    double d = std::abs(cur_best - last_best_);
-    if (iter_>0 && d <= opt_.eps) ++stableCount_; else stableCount_=1;
-    last_best_=cur_best;
-    return (stableCount_>=opt_.sim);
-}
-bool StopController::checkWSS(double cur_worst){
-    double d = std::abs(cur_worst - last_worst_);
-    if (iter_>0 && d <= opt_.eps) ++stableCount_; else stableCount_=1;
-    last_worst_=cur_worst;
-    return (stableCount_>=opt_.sim);
-}
-bool StopController::checkTSS(const std::vector<double>& sorted){
-    int K = std::max(1, (int)std::ceil(NP_*opt_.sumRate));
-    double s=0.0; for(int i=0;i<K;++i) s += sorted[i]; // οι καλύτεροι K (sorted asc)
-    double d = std::abs(s - last_sumTop_);
-    if (iter_>0 && d <= opt_.eps) ++stableCount_; else stableCount_=1;
-    last_sumTop_ = s;
-    return (stableCount_>=opt_.sim);
-}
-bool StopController::checkBOSS(const std::vector<double>& sorted){
-    int K = std::max(1, (int)std::ceil(NP_*opt_.sumRate));
-    double s=0.0; for(int i=0;i<K;++i) s += sorted[(int)sorted.size()-1 - i]; // χειρότεροι
-    double d = std::abs(s - last_sumBot_);
-    if (iter_>0 && d <= opt_.eps) ++stableCount_; else stableCount_=1;
-    last_sumBot_ = s;
-    return (stableCount_>=opt_.sim);
-}
-bool StopController::checkSRS(double cur_range){
-    double d = std::abs(cur_range - last_range_);
-    if (iter_>0 && d <= opt_.eps) ++stableCount_; else stableCount_=1;
-    last_range_=cur_range;
-    return (stableCount_>=opt_.sim);
-}
-bool StopController::checkIRS(double impr_best, double impr_worst){
-    double cur = std::abs( (impr_worst) - (impr_best) );
-    double d = std::abs(cur - (last_impr_best_ - last_impr_worst_));
-    if (iter_>0 && d <= opt_.eps) ++stableCount_; else stableCount_=1;
-    last_impr_best_=impr_best; last_impr_worst_=impr_worst;
-    return (stableCount_>=opt_.sim);
-}
-bool StopController::checkDoublebox(const std::vector<double>& fx){
-    double v = variance_(fx);
-    bool improved = (fx.size()>0 && *std::min_element(fx.begin(),fx.end()) < global_best_);
-    if (improved){ global_best_ = *std::min_element(fx.begin(),fx.end()); last_var_at_improvement_ = v; }
-    bool stop = (v <= 0.5 * last_var_at_improvement_);
-    return stop;
-}
-bool StopController::updateAndCheck(const std::vector<double>& fx){
-    ++iter_;
-    if (opt_.rule==StopRule::NONE) return false;
-    std::vector<double> sorted = fx; std::sort(sorted.begin(), sorted.end());
-    double best = sorted.front();
-    double worst= sorted.back();
-    double range= worst - best;
 
-    auto one = [&](StopRule r){
-        switch(r){
-            case StopRule::BSS: return checkBSS(best);
-            case StopRule::WSS: return checkWSS(worst);
-            case StopRule::TSS: return checkTSS(sorted);
-            case StopRule::BOSS:return checkBOSS(sorted);
-            case StopRule::SRS: return checkSRS(range);
-            case StopRule::IRS: {
-                double impr_best  = (iter_>1? last_best_  - best  : 0.0);
-                double impr_worst = (iter_>1? last_worst_ - worst : 0.0);
-                return checkIRS(impr_best, impr_worst);
-            }
-            case StopRule::DOUBLEBOX: return checkDoublebox(fx);
-            case StopRule::MAXEVALS:  return false;
-            default: return false;
+// Counts the consecutive iterations in which the monitored value changed by
+// at most eps; the iteration that starts a stable stretch counts as 1.
+bool StopController::Stable::update(double v, double eps, int sim){
+    if (has_last && std::isfinite(v) && std::isfinite(last) && std::fabs(v - last) <= eps) ++count;
+    else count = 1;
+    last = v;
+    has_last = true;
+    return count >= std::max(1, sim);
+}
+
+bool StopController::Doublebox::update(double cur_best, int min_iters){
+    ++k;
+    const bool improved = (cur_best < best);
+    if (improved) best = cur_best;
+    if (!std::isfinite(best)) return false;
+    // Welford update with the best-so-far value of this iteration
+    const double d = best - mean;
+    mean += d / (double)k;
+    m2   += d * (best - mean);
+    const double var = (k > 1) ? m2 / (double)(k - 1) : 0.0;
+    if (improved) var_at_last_improvement = var;
+    return k >= (long long)std::max(1, min_iters) && var <= 0.5 * var_at_last_improvement;
+}
+
+bool StopController::checkRule(StopRule r, const std::vector<double>& sorted){
+    const int n = (int)sorted.size();
+    const double best  = sorted.front();
+    const double worst = sorted.back();
+    const int K = std::min(n, std::max(1, (int)std::ceil(n * opt_.sumRate)));
+    switch (r){
+        case StopRule::BSS: return bss_.update(best,  opt_.eps, opt_.sim);
+        case StopRule::WSS: return wss_.update(worst, opt_.eps, opt_.sim);
+        case StopRule::TSS: {
+            double s = 0.0; for (int i = 0; i < K; ++i) s += sorted[i];           // best K
+            return tss_.update(s, opt_.eps, opt_.sim);
         }
-    };
-
-    if (opt_.rule==StopRule::ALL){
-        StopRule rules[] = {StopRule::BSS,StopRule::WSS,StopRule::TSS,StopRule::BOSS,StopRule::SRS,StopRule::IRS,StopRule::DOUBLEBOX};
-        for (auto r: rules){ if (one(r)) return true; }
-        return false;
-    } else {
-        return one(opt_.rule);
+        case StopRule::BOSS: {
+            double s = 0.0; for (int i = 0; i < K; ++i) s += sorted[n - 1 - i];   // worst K
+            return boss_.update(s, opt_.eps, opt_.sim);
+        }
+        case StopRule::SRS: return srs_.update(worst - best, opt_.eps, opt_.sim);
+        case StopRule::IRS: {
+            bool stop = false;
+            if (irs_has_prev_) {
+                const double impr_best  = irs_prev_best_  - best;
+                const double impr_worst = irs_prev_worst_ - worst;
+                stop = irs_.update(std::fabs(impr_worst - impr_best), opt_.eps, opt_.sim);
+            }
+            irs_prev_best_ = best; irs_prev_worst_ = worst; irs_has_prev_ = true;
+            return stop;
+        }
+        case StopRule::DOUBLEBOX: return dbox_.update(best, opt_.sim);
+        case StopRule::MAXEVALS:  return false;
+        default:                  return false;
     }
+}
+
+bool StopController::updateAndCheck(const std::vector<double>& fx){
+    if (opt_.rule == StopRule::NONE || opt_.rule == StopRule::MAXEVALS) return false;
+    if (fx.empty()) return false;
+    std::vector<double> sorted;
+    sorted.reserve(fx.size());
+    for (double v : fx) sorted.push_back(std::isnan(v) ? std::numeric_limits<double>::infinity() : v);
+    std::sort(sorted.begin(), sorted.end());
+
+    if (opt_.rule == StopRule::ALL){
+        // Every rule is updated every iteration (own state), then any may stop.
+        static const StopRule rules[] = {StopRule::BSS, StopRule::WSS, StopRule::TSS, StopRule::BOSS,
+                                         StopRule::SRS, StopRule::IRS, StopRule::DOUBLEBOX};
+        bool stop = false;
+        for (auto r : rules) stop = checkRule(r, sorted) || stop;
+        return stop;
+    }
+    return checkRule(opt_.rule, sorted);
 }

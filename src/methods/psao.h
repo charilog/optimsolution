@@ -108,6 +108,7 @@ private:
     std::atomic<int>    islands_stopped_{0};
     int                 K_{0};
     bool                globally_stopped_{false};
+    bool                budget_checks_{true};   // false only while islands run in parallel (see run_island_phase_())
 
 private:
     // helpers
@@ -120,6 +121,7 @@ private:
     void island_random_(Island& I);
     void island_eval_and_update_(Island& I, int i);
     void island_recompute_worst_(Island& I);
+    void run_island_phase_(const std::function<void(int)>& fn);
     void island_update_bss_(Island& I);
 
     void parallel_for_islands_(const std::function<void(int)>& fn);

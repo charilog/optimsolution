@@ -32,7 +32,9 @@ namespace optimsolution {
  *   Pc(x)   = (4.013*E*sqrt(x2^2*x3^6/36) / L^2) * (1 - (x2/(2L))*sqrt(E/(4G)))
  *
  * Domain: 0.1<=x0<=2, 0.1<=x1<=10, 0.1<=x2<=10, 0.1<=x3<=2.
- * Known best (literature): f* ~= 1.72485 at x* ~= (0.2057, 3.4705, 9.0366, 0.2057).
+ * Optimum of this formulation: f* = 1.695247165 at
+ *   x* ~= (0.2057, 3.2531, 9.0366, 0.2057). (1.72485 at (0.2057, 3.4705,
+ *   9.0366, 0.2057) is the optimum of a different welded-beam variant.)
  *
  * NOTE: this is the same problem as the "welded beam design" example discussed
  * in Peng et al., "A Modified Sand Cat Swarm Optimization Algorithm..."
@@ -53,9 +55,12 @@ public:
 
 protected:
     double evaluate_core(const Vec& x) override;  // penalized objective
+    bool   hasConstraints() const override { return true; }
+    double constraintViolation(const Vec& x) override;  // 0 = feasible
     void   gradient_core(const Vec& x, Vec& g) override; // numeric forward diffs
 
 private:
+    double evaluateParts(const Vec& x, double& maxViol) const;  // objective + violation
     double P_, L_, E_, G_;
     double tau_max_, sigma_max_, delta_max_;
     double w_pen_;

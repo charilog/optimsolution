@@ -1,6 +1,7 @@
 #pragma once
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace optimsolution {
@@ -42,6 +43,7 @@ struct GeneralOptions {
     bool        csv_enable      = false;    // master switch
     bool        csv_convergence = true;     //  *_convergence.csv
     bool        csv_summary     = true;     //  *_summary.csv
+    bool        csv_runs        = true;     //  *_runs.csv: one row per run (final f, evals, x*)
     std::string csv_prefix      = "";       // if null, auto (method_problem_d<dim>_YYYYmmdd-HHMMSS)
 };
 
@@ -58,6 +60,10 @@ struct TerminationOptions {
 
 struct MethodConfig {
     std::unordered_map<std::string, std::string> kv;
+    // Optional: when set, every key a method asks for (getInt/getDbl/getBool/
+    // getStr, lower-cased) is recorded here. Used by the sensitivity mode to
+    // warn when a swept parameter is never read by the method.
+    std::unordered_set<std::string>* accessed = nullptr;
     int    getInt (const std::string& k, int def) const;
     double getDbl (const std::string& k, double def) const;
     bool   getBool(const std::string& k, bool def) const;

@@ -49,6 +49,12 @@ void TRIDENTDE::configure(const MethodConfig& mc)
 // --- Safe evaluation ---
 double TRIDENTDE::eval_safe(const Vec& x)
 {
+    // BUGFIX (budget): one agent step makes trials_per_agent + 3
+    // evaluations and the micro-restart several more, with the budget
+    // checked only between agents, so a run could end up ~5 evaluations
+    // over max_evals (found by --audit). An evaluation that no longer fits
+    // in the budget is not made (+inf: never accepted).
+    if (prob_->calls() >= max_evals_) return std::numeric_limits<double>::infinity();
     double v = prob_->evaluate(x);
     if (!std::isfinite(v)) v = 1e100;
     return v;

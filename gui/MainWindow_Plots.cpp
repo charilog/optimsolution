@@ -944,7 +944,7 @@ void MainWindow::ensureLandscapeGridForTab(int index) {
 
 void MainWindow::tryLoadLandscapeForTab(int index) {
   auto* tab = outputTab(index);
-  if (!tab || tab->isPortfolioRun) return;   // Portfolio tabs have no *_landscape.csv
+  if (!tab || tab->isPortfolioRun || tab->isAuditRun || tab->isNoveltyRun) return;   // Portfolio/audit/novelty tabs have no *_landscape.csv
   if (!tab || !tab->landscapePlot) return; // no Landscape tab for this run (not 2D, or sensitivity mode)
 
   auto* lw = dynamic_cast<LandscapeWidget*>(tab->landscapePlot);

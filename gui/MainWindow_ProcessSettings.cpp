@@ -249,6 +249,10 @@ void MainWindow::startCliProcess(const QStringList& args) {
       if (cfg_ && !settingsPath_.isEmpty()) cfg_->load(settingsPath_);
       currentRunNumber_ = 1;
       singleRunsPerJob_ = globalRunsFromSettings();
+      auditMethodsDone_ = 0;
+      auditMethodsTotal_ = 0;
+      auditCurrentMethod_.clear();
+      auditTextCarry_.clear();
       progressPollDir_  = runtimeWd;
       progressPollStartTime_ = QDateTime::currentDateTimeUtc();
 
@@ -401,6 +405,9 @@ void MainWindow::updateOutputProgressFromText(const QString& text) {
 
 void MainWindow::onProcessFinished(int exitCode, QProcess::ExitStatus status) {
   Q_UNUSED(status);
+  // The output folder may have been created by this very run: mark it with
+  // the run's mode now (see guardedStart()).
+  if (lastStartedMode_ >= 0) writeModeMarker(lastStartedMode_);
 
   // Stop the convergence CSV poll timer and do one final read.
   if (progressPollTimer_) progressPollTimer_->stop();
@@ -644,6 +651,8 @@ void MainWindow::onProcessFinished(int exitCode, QProcess::ExitStatus status) {
     tryLoadLandscapeForTab(activeOutputRunIndex_);
     if (!inSensQueue) tryLoadSensitivityForTab(activeOutputRunIndex_);
     tryLoadPortfolioForTab(activeOutputRunIndex_);
+    tryLoadAuditForTab(activeOutputRunIndex_);
+    tryLoadNoveltyForTab(activeOutputRunIndex_);
   }
 
   // Batch progression (v41): CSV scanning/parsing is performed off the GUI thread.
@@ -884,7 +893,11 @@ void MainWindow::appendFinishSummaryColored(int exitCode) {
   if (!timePerRun.isEmpty()) appendLogStyled("Time per run: " + timePerRun, cText, false);
 
   if (!success.isEmpty()) {
-    if (success.contains("0%", Qt::CaseInsensitive)) appendLogStyled("Success rate: " + success, cWarn, true);
+    // "0%" used to match "100%" as well; the rate is now read as a number
+    // (and "n/a" when the problem has no known optimum).
+    bool okPct = false;
+    const double pctVal = QString(success).section('%', 0, 0).trimmed().toDouble(&okPct);
+    if (!okPct || pctVal < 100.0) appendLogStyled("Success rate: " + success, cWarn, true);
     else appendLogStyled("Success rate: " + success, cOk, true);
   }
 

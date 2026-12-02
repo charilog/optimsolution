@@ -27,7 +27,7 @@
 namespace optimsolution_gui {
 
 namespace {
-constexpr const char* kGuiVersion = "56";
+constexpr const char* kGuiVersion = "57";
 
 // Some entries of the method list are very long (a whole description), and a
 // combo box by default is as wide as its widest entry -- which made the
@@ -68,7 +68,7 @@ void makeComboCompact(QComboBox* cb) {
 void MainWindow::tryLoadSensitivityForTab(int index) {
   if (index < 0 || index >= static_cast<int>(outputRuns_.size())) return;
   OutputRunTab& tab = outputRuns_[index];
-  if (tab.isPortfolioRun) return;   // Portfolio tabs have no sensitivity_results.csv
+  if (tab.isPortfolioRun || tab.isAuditRun || tab.isNoveltyRun) return;   // Portfolio/audit/novelty tabs have no sensitivity_results.csv
 
   if (!tab.sensitivityLog || !tab.sensitivityParamCombo || !tab.sensitivityPlot || !tab.sensitivitySummaryTable) return;
 
@@ -531,6 +531,8 @@ void MainWindow::buildUi() {
   runModeBox_->addItem("Meta-dataset pipeline (batch + ELA + ML)", 5);
   runModeBox_->addItem("Neural-network landscape / generalization gap", 6);
   runModeBox_->addItem("Portfolio / dynamic algorithm switching (mid-run)", 7);
+  runModeBox_->addItem("Integrity audit (bias, budget, reproducibility)", 8);
+  runModeBox_->addItem("Novelty / equivalence of methods (behavioural fingerprint)", 9);
   form->addRow("Run mode", runModeBox_);
   // The run modes are now top-level tabs of the main window (see
   // assembleMainTabs()). The combo box is kept, unchanged, as the single source
@@ -666,6 +668,7 @@ connect(batchMethodsList_, &QListWidget::currentItemChanged, this,
 batchListsRow->addWidget(batchMethodsBox, 1);
 
 auto* batchProblemsBox = new QGroupBox("Problems", batchPanel_);
+batchProblemsBox->setObjectName("batchProblemsBox");
 auto* batchProblemsLay = new QVBoxLayout(batchProblemsBox);
 batchProblemsLay->setContentsMargins(8, 8, 8, 8);
 batchProblemsList_ = new QListWidget(batchProblemsBox);
@@ -707,6 +710,57 @@ connect(dimSpin_, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int 
 });
 
 batchListsRow->addWidget(batchProblemsBox, 1);
+
+// Integrity audit only: the problems of its centre-bias check, selected the
+// same way as Methods / Problems. Only problems whose optimum is the centre
+// of the box are listed (see populateAuditCenterList()); their dimension is
+// the audit panel's "Centre-bias dimension".
+auditCenterBox_ = new QGroupBox("Centre-bias problems", batchPanel_);
+{
+  auto* cLay = new QVBoxLayout(auditCenterBox_);
+  cLay->setContentsMargins(8, 8, 8, 8);
+  auditCenterList_ = new QListWidget(auditCenterBox_);
+  auditCenterList_->setSelectionMode(QAbstractItemView::ExtendedSelection);
+  auditCenterList_->setToolTip("Problems of the centre-bias check: each runs as it is (optimum at the centre of "
+                               "the box) and randomly shifted. Only problems with the optimum at the centre are listed.");
+  cLay->addWidget(auditCenterList_);
+  // Keep the selection in [audit] center_problems right away, so it survives
+  // switching to another mode and back.
+  connect(auditCenterList_, &QListWidget::itemSelectionChanged, this, [this]() {
+    if (!cfg_ || !auditCenterList_) return;
+    QStringList sel;
+    for (auto* it : auditCenterList_->selectedItems()) sel << it->data(Qt::UserRole).toString();
+    cfg_->setValue("audit", "center_problems", sel.join(','));
+  });
+}
+batchListsRow->addWidget(auditCenterBox_, 1);
+auditCenterBox_->setVisible(false);
+
+// Novelty mode only: the reference methods every selected candidate (Methods
+// list) is compared with. "rs" is the uniform random search built into the
+// mode; the other entries are the methods of the factory. The selection is
+// kept in [novelty] references (see populateNoveltyReferenceList()).
+noveltyRefBox_ = new QGroupBox("Reference methods", batchPanel_);
+{
+  auto* rLay = new QVBoxLayout(noveltyRefBox_);
+  rLay->setContentsMargins(8, 8, 8, 8);
+  noveltyRefList_ = new QListWidget(noveltyRefBox_);
+  noveltyRefList_->setSelectionMode(QAbstractItemView::ExtendedSelection);
+  noveltyRefList_->setToolTip("Established methods a candidate could be a re-skin of. Every method selected in the "
+                              "Methods list is tested against each of them.\n"
+                              "rs = uniform random search, built into the novelty mode (a method indistinguishable "
+                              "from it does not search).");
+  rLay->addWidget(noveltyRefList_);
+  connect(noveltyRefList_, &QListWidget::itemSelectionChanged, this, [this]() {
+    if (!cfg_ || !noveltyRefList_) return;
+    QStringList sel;
+    for (int i = 0; i < noveltyRefList_->count(); ++i)
+      if (auto* it = noveltyRefList_->item(i); it && it->isSelected()) sel << it->data(Qt::UserRole).toString();
+    cfg_->setValue("novelty", "references", sel.join(','));
+  });
+}
+batchListsRow->addWidget(noveltyRefBox_, 1);
+noveltyRefBox_->setVisible(false);
 batchLay->addLayout(batchListsRow, 1);
 
 auto* batchSettingsBox = new QGroupBox("Batch settings", batchPanel_);
@@ -751,6 +805,332 @@ batchSettingsLay->addRow(batchStatsNoteLbl);
   // Progress bar removed from batch settings — the output area already has one.
 
 batchLay->addWidget(batchSettingsBox, 0);
+
+// ── Integrity audit settings (run mode 8) ──────────────────────────────
+// The audit runs every method selected in the Methods list above through a
+// fixed set of checks (src/mode_audit.cpp, "--audit"). Its own problems are
+// set here, not in the Problems list (which is hidden in this mode): the
+// centre-bias test needs problems whose optimum is the centre of the box,
+// and the structural-bias test uses its own random function f0. The
+// values are kept in the [audit] section of the settings file.
+auditPanel_ = new QGroupBox("Integrity audit settings", batchPanel_);
+{
+  auto* aLay = new QFormLayout(auditPanel_);
+  aLay->setContentsMargins(8, 8, 8, 8);
+
+  static const char* const kCheckLabels[7] = {
+    "Centre bias", "Structural bias", "Budget", "Out-of-box", "Reproducibility", "Reported result", "Behaviour"};
+  static const char* const kCheckTips[7] = {
+    "Runs each method on functions whose optimum is the centre of the box and on randomly shifted "
+    "copies of them. Much better results on the unshifted copies mean the method exploits the position "
+    "of the optimum rather than the landscape (Kudela 2022).",
+    "Runs each method on f0, a function that returns independent uniform random numbers. The final "
+    "points of an unbiased method are uniform in the box; a pull to the centre or to the bounds is "
+    "structural bias (Kononova et al. 2015; Vermetten et al. 2022).",
+    "Counts every objective evaluation, finite-difference gradients and end-of-run refinements included, "
+    "and compares it with the budget and with the count the run reports.",
+    "Counts evaluations made outside the search box.",
+    "The same seed twice, and 1 thread vs several threads, must give bit-identical results.",
+    "The returned f must equal f(x) of the returned x, x must lie in the box, and the last progress "
+    "line (used by the convergence CSV and the Batch tables) must show the returned f.",
+    "Behavioural fingerprint from the evaluated points (diversity, step length, distance to the best, "
+    "improvement rate, closeness to the bounds over 10 budget windows); gives the distance between "
+    "methods and a clustering of them."};
+  auto* checksW = new QWidget(auditPanel_);
+  auto* checksLay = new QGridLayout(checksW);
+  checksLay->setContentsMargins(0, 0, 0, 0);
+  checksLay->setHorizontalSpacing(12);
+  for (int i = 0; i < 7; ++i) {
+    auditCheckBoxes_[i] = new QCheckBox(kCheckLabels[i], checksW);
+    auditCheckBoxes_[i]->setChecked(true);
+    auditCheckBoxes_[i]->setToolTip(kCheckTips[i]);
+    checksLay->addWidget(auditCheckBoxes_[i], i / 4, i % 4);
+  }
+  aLay->addRow("Checks", checksW);
+
+  auto makeSpin = [&](int lo, int hi, int step, int val, const QString& tip) {
+    auto* sp = new QSpinBox(auditPanel_);
+    sp->setRange(lo, hi);
+    sp->setSingleStep(step);
+    sp->setValue(val);
+    sp->setToolTip(tip);
+    sp->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    sp->setMinimumWidth(90);
+    return sp;
+  };
+  // One row of "label spin label spin ..." widgets.
+  auto makeRow = [&](std::initializer_list<std::pair<const char*, QSpinBox*>> items) {
+    auto* w = new QWidget(auditPanel_);
+    auto* l = new QHBoxLayout(w);
+    l->setContentsMargins(0, 0, 0, 0);
+    bool first = true;
+    for (const auto& it : items) {
+      if (it.first && *it.first) {
+        if (!first) l->addSpacing(10);
+        l->addWidget(new QLabel(QString::fromLatin1(it.first), w));
+      }
+      l->addWidget(it.second);
+      first = false;
+    }
+    l->addStretch(1);
+    return w;
+  };
+  auditRunsSpin_ = makeSpin(2, 1000, 1, 10,
+    "Independent runs per method and problem for the centre-bias, budget, out-of-box and reported-result checks.");
+  auditDimSpin_ = makeSpin(1, 1000, 1, 10, "Dimension of the centre-bias problems. The problems of the other checks "
+                                           "use the dimensions of the Problems list, as in Batch run.");
+  auditEvalsPerDimSpin_ = makeSpin(10, 10000000, 100, 1000, "Evaluation budget per run = this value x dimension.");
+  auditGlobalBudgetChk_ = new QCheckBox("Use [global] max_evals", auditPanel_);
+  auditGlobalBudgetChk_->setToolTip("Budget of every run = max_evals of the Global settings (e.g. 10000xD), the same "
+                                    "budget as your other experiments, instead of 'Evaluations per dimension'.\n"
+                                    "With the default 10000xD the audit takes about 10 times longer (turbo / rembo much "
+                                    "more).");
+  connect(auditGlobalBudgetChk_, &QCheckBox::toggled, this, [this](bool on) {
+    if (auditEvalsPerDimSpin_) auditEvalsPerDimSpin_->setEnabled(!on);
+  });
+  {
+    auto* w = new QWidget(auditPanel_);
+    auto* l = new QHBoxLayout(w);
+    l->setContentsMargins(0, 0, 0, 0);
+    l->addWidget(auditRunsSpin_);
+    l->addSpacing(10);
+    l->addWidget(new QLabel("Evaluations per dimension", w));
+    l->addWidget(auditEvalsPerDimSpin_);
+    l->addWidget(auditGlobalBudgetChk_);
+    l->addSpacing(10);
+    l->addWidget(new QLabel("Centre-bias dimension", w));
+    l->addWidget(auditDimSpin_);
+    l->addSpacing(10);
+    l->addWidget(new QLabel("Centre shift", w));
+    auditShiftSpin_ = new QDoubleSpinBox(w);
+    auditShiftSpin_->setRange(0.0, 0.9);
+    auditShiftSpin_->setSingleStep(0.05);
+    auditShiftSpin_->setDecimals(2);
+    auditShiftSpin_->setValue(0.25);
+    auditShiftSpin_->setToolTip("Centre-bias check: each problem is also run with its optimum moved by up to this fraction "
+                                "of the half-range per coordinate. 0 = null control: the same function with independent "
+                                "seeds (shows the false-flag rate of the test).");
+    l->addWidget(auditShiftSpin_);
+    l->addStretch(1);
+    aLay->addRow("Runs per check", w);
+  }
+
+  auditSbRunsSpin_ = makeSpin(5, 10000, 10, 50, "Runs on f0 (structural-bias test).");
+  auditSbDimSpin_ = makeSpin(1, 1000, 1, 30, "Dimension of f0 (structural-bias test).");
+  auditSbEvalsSpin_ = makeSpin(10, 100000000, 1000, 10000, "Evaluations per run on f0 (structural-bias test).");
+  aLay->addRow("Structural bias (f0)", makeRow({{"runs", auditSbRunsSpin_}, {"dimension", auditSbDimSpin_},
+                                                 {"evaluations", auditSbEvalsSpin_}}));
+
+  auditBehaviourRunsSpin_ = makeSpin(1, 1000, 1, 5, "Runs per problem for the behavioural fingerprint.");
+  auditThreadsSpin_ = makeSpin(2, 256, 1, 4, "Thread count compared with 1 thread in the reproducibility check.");
+  aLay->addRow("Behaviour runs", makeRow({{"", auditBehaviourRunsSpin_},
+                                           {"Threads (reproducibility)", auditThreadsSpin_}}));
+  auditSeedLbl_ = new QLabel(auditPanel_);
+  auditSeedLbl_->setToolTip("Seeds of the audit runs start at seed_base of the Global settings, as in every other mode.\n"
+                            "Edit it in Settings -> Global -> seed_base.");
+  aLay->addRow("Seed", auditSeedLbl_);
+  {
+    auto* w = new QWidget(auditPanel_);
+    auto* l = new QHBoxLayout(w);
+    l->setContentsMargins(0, 0, 0, 0);
+    auditDecompChk_ = new QCheckBox("Origin vs box centre", w);
+    auditDecompChk_->setChecked(true);
+    auditDecompChk_->setToolTip("Centre-bias check: also run every problem with only the box moved (optimum stays at the "
+                                "origin) and with box and function moved together (optimum stays at the box centre).\n"
+                                "Tells a pull towards the coordinate origin from a pull towards the box centre "
+                                "(column center_type). Doubles the time of the centre-bias check.");
+    auditVariantsChk_ = new QCheckBox("Ablation variants", w);
+    auditVariantsChk_->setToolTip("Also audit, next to each selected method that has one, its ablation variant:\n"
+                                  "<method>_ti = the same method with its origin-dependent operator rewritten on "
+                                  "differences of positions (translation invariant).\n"
+                                  "The variants are not listed among the methods.");
+    connect(auditVariantsChk_, &QCheckBox::toggled, this, [this](bool on) {
+      if (cfg_) cfg_->setValue("audit", "ablation_variants", on ? "1" : "0");
+      onRefreshFactory();   // the variants appear in / leave the method lists
+    });
+    if (optimsolution::listAblationVariantNames().empty()) {
+      auditVariantsChk_->setChecked(false);
+      auditVariantsChk_->setEnabled(false);
+      auditVariantsChk_->setToolTip("This build has no ablation variants (src/methods/ablation/ was not compiled).");
+    }
+    l->addWidget(auditDecompChk_);
+    l->addSpacing(10);
+    l->addWidget(auditVariantsChk_);
+    l->addStretch(1);
+    aLay->addRow("Analysis", w);
+  }
+
+  auto* aHint = new QLabel(
+    "Every method selected in the Methods list runs with its own settings (as in a normal run). The Problems "
+    "list (with its dimensions, as in Batch run) feeds the budget, out-of-box, reproducibility, reported-result "
+    "and behaviour checks; the Centre-bias problems list feeds the centre-bias check; structural bias uses its "
+    "own random function f0. Results: Audit summary (one row per method with its flags), Centre bias, "
+    "Structural bias, Integrity (per run) and Behaviour tabs.", auditPanel_);
+  aHint->setWordWrap(true);
+  aLay->addRow(aHint);
+}
+batchLay->addWidget(auditPanel_, 0);
+auditPanel_->setVisible(false);
+
+// ── Novelty / equivalence settings (run mode 9) ────────────────────────
+// Every method selected in the Methods list (the candidates) is compared
+// with every method of the Reference methods list, on the problems of the
+// Problems list (with their dimensions, as in Batch run): src/mode_novelty.cpp,
+// "--novelty". The values are kept in the [novelty] section of the settings file.
+noveltyPanel_ = new QGroupBox("Novelty / equivalence settings", batchPanel_);
+{
+  auto* nLay = new QFormLayout(noveltyPanel_);
+  nLay->setContentsMargins(8, 8, 8, 8);
+
+  auto makeSpin = [&](int lo, int hi, int step, int val, const QString& tip) {
+    auto* sp = new QSpinBox(noveltyPanel_);
+    sp->setRange(lo, hi);
+    sp->setSingleStep(step);
+    sp->setValue(val);
+    sp->setToolTip(tip);
+    sp->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    sp->setMinimumWidth(90);
+    return sp;
+  };
+  auto makeDbl = [&](double lo, double hi, double step, int dec, double val, const QString& tip) {
+    auto* sp = new QDoubleSpinBox(noveltyPanel_);
+    sp->setRange(lo, hi);
+    sp->setSingleStep(step);
+    sp->setDecimals(dec);
+    sp->setValue(val);
+    sp->setToolTip(tip);
+    sp->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    sp->setMinimumWidth(80);
+    return sp;
+  };
+  // One row of "label widget label widget ..." items.
+  auto makeRow = [&](std::initializer_list<std::pair<const char*, QWidget*>> items) {
+    auto* w = new QWidget(noveltyPanel_);
+    auto* l = new QHBoxLayout(w);
+    l->setContentsMargins(0, 0, 0, 0);
+    bool first = true;
+    for (const auto& it : items) {
+      if (it.first && *it.first) {
+        if (!first) l->addSpacing(10);
+        l->addWidget(new QLabel(QString::fromLatin1(it.first), w));
+      }
+      l->addWidget(it.second);   // reparents the widget to the row
+      first = false;
+    }
+    l->addStretch(1);
+    return w;
+  };
+
+  noveltyRunsSpin_ = makeSpin(5, 100000, 5, 30,
+    "Independent runs per method and problem, each with its own seed stream. 30 is the minimum for a useful "
+    "equivalence test with the default margin; 50 gives clearly more power. Equivalence is never claimed with "
+    "fewer than 10 runs.");
+  noveltyEvalsPerDimSpin_ = makeSpin(10, 100000000, 100, 1000, "Evaluation budget per run = this value x dimension.");
+  noveltyGlobalBudgetChk_ = new QCheckBox("Use [global] max_evals", noveltyPanel_);
+  noveltyGlobalBudgetChk_->setToolTip("Budget of every run = max_evals of the Global settings (e.g. 10000xD), the same "
+                                      "budget as your other experiments, instead of 'Evaluations per dimension'.");
+  connect(noveltyGlobalBudgetChk_, &QCheckBox::toggled, this, [this](bool on) {
+    if (noveltyEvalsPerDimSpin_) noveltyEvalsPerDimSpin_->setEnabled(!on);
+  });
+  noveltyPopulationSpin_ = makeSpin(0, 1000000, 10, 0,
+    "0 = every method with its own population size (as configured).\n"
+    "> 0 = the same population size for every method: removes the most obvious confounder of a behavioural "
+    "comparison.");
+  noveltyPopulationSpin_->setSpecialValueText("as configured");
+  noveltyPopulationSpin_->setMinimumWidth(120);
+  nLay->addRow("Runs", makeRow({{"", noveltyRunsSpin_}, {"Evaluations per dimension", noveltyEvalsPerDimSpin_},
+                                {"", noveltyGlobalBudgetChk_}, {"Population", noveltyPopulationSpin_}}));
+
+  noveltyKSpin_ = makeSpin(1, 999, 1, 5, "Neighbours of the k-NN two-sample statistic.");
+  noveltyPermSpin_ = makeSpin(99, 1000000, 100, 999, "Replicates of the permutation test (difference).");
+  noveltyBootSpin_ = makeSpin(199, 1000000, 500, 2999,
+    "Replicates of the pair bootstrap (equivalence upper bound, at level alpha / number of references). "
+    "Keep it >= 20 x references / alpha.");
+  noveltyAlphaSpin_ = makeDbl(0.001, 0.499, 0.01, 3, 0.05, "Significance level of every test.");
+  nLay->addRow("Tests", makeRow({{"k", noveltyKSpin_}, {"Permutations", noveltyPermSpin_},
+                                 {"Bootstrap", noveltyBootSpin_}, {"alpha", noveltyAlphaSpin_}}));
+
+  noveltySepMarginSpin_ = makeDbl(0.01, 0.99, 0.05, 2, 0.20,
+    "Behaviour equivalence margin on the separation 2S - 1 (S = share of a run's k nearest runs that belong to "
+    "its own method; 0 = indistinguishable, 1 = always told apart). 0.2 means S < 0.6.");
+  noveltyPerfMarginSpin_ = makeDbl(0.01, 0.49, 0.01, 2, 0.14,
+    "Performance equivalence margin on A = P(error_a < error_b) (Vargha-Delaney): 0.5 +- this value "
+    "(0.14 = less than a 'medium' effect).");
+  nLay->addRow("Equivalence margins", makeRow({{"Behaviour (separation)", noveltySepMarginSpin_},
+                                               {"Performance (A)", noveltyPerfMarginSpin_}}));
+
+  static const char* const kFeatLabels[8] = {
+    "Diversity", "Distance to best", "Improvement rate", "Near bounds",
+    "Distance to centre", "Copies of best", "Move dimensionality", "Step (order-sensitive)"};
+  static const char* const kFeatTips[8] = {
+    "sqrt(mean per-coordinate variance) of the evaluated points (unit box), per budget window.",
+    "Distance of an evaluated point to the best-so-far point / sqrt(D).",
+    "Share of evaluations that improve the best-so-far value.",
+    "Share of points with a coordinate within 1% of a bound.",
+    "RMS distance from the centre of the box (1 = uniform sampling).",
+    "Share of coordinates copied exactly from the best point (crossover / attraction-to-elite signature).",
+    "Participation ratio of x - best: 1 = isotropic move, 1/D = one-coordinate move.",
+    "Distance to the previously evaluated point. Off by default: it depends on the order in which a method "
+    "evaluates the members of a population, an implementation detail, not a search property."};
+  auto* featW = new QWidget(noveltyPanel_);
+  auto* featLay = new QGridLayout(featW);
+  featLay->setContentsMargins(0, 0, 0, 0);
+  featLay->setHorizontalSpacing(12);
+  for (int i = 0; i < 8; ++i) {
+    noveltyFeatureChks_[i] = new QCheckBox(kFeatLabels[i], featW);
+    noveltyFeatureChks_[i]->setChecked(i < 7);
+    noveltyFeatureChks_[i]->setToolTip(kFeatTips[i]);
+    featLay->addWidget(noveltyFeatureChks_[i], i / 4, i % 4);
+  }
+  nLay->addRow("Fingerprint", featW);
+
+  noveltyNullControlChk_ = new QCheckBox("Null control", noveltyPanel_);
+  noveltyNullControlChk_->setChecked(true);
+  noveltyNullControlChk_->setToolTip("Also run every reference again with another seed stream. Reference vs itself must "
+                                     "not come out distinct more often than alpha: a calibration check of the whole "
+                                     "pipeline on the real methods.");
+  noveltyAllPairsChk_ = new QCheckBox("All pairs (matrix, clustering, classes)", noveltyPanel_);
+  noveltyAllPairsChk_->setChecked(true);
+  noveltyAllPairsChk_->setToolTip("Also test every candidate-candidate and reference-reference pair: distance and "
+                                  "separation matrices, clustering and classes of equivalent methods.");
+  noveltyThreadsSpin_ = makeSpin(0, 1024, 1, 0, "Threads for the independent runs and the pair tests (0 = all cores). "
+                                                "The results do not depend on it.");
+  noveltyThreadsSpin_->setSpecialValueText("all cores");
+  noveltyThreadsSpin_->setMinimumWidth(100);
+  noveltyVariantsChk_ = new QCheckBox("Ablation variants", noveltyPanel_);
+  noveltyVariantsChk_->setToolTip("List the ablation variants in the Methods and Reference methods lists:\n"
+                                  "<method>_ti = the same method with its origin-dependent operator rewritten on "
+                                  "differences of positions (translation invariant).\n"
+                                  "Select them like any other method, e.g. the variants as candidates and their "
+                                  "originals as references.");
+  connect(noveltyVariantsChk_, &QCheckBox::toggled, this, [this](bool on) {
+    if (cfg_) cfg_->setValue("novelty", "ablation_variants", on ? "1" : "0");
+    onRefreshFactory();   // the variants appear in / leave the method lists
+  });
+  if (optimsolution::listAblationVariantNames().empty()) {
+    noveltyVariantsChk_->setChecked(false);
+    noveltyVariantsChk_->setEnabled(false);
+    noveltyVariantsChk_->setToolTip("This build has no ablation variants (src/methods/ablation/ was not compiled).");
+  }
+  nLay->addRow("Analysis", makeRow({{"", noveltyNullControlChk_}, {"", noveltyAllPairsChk_},
+                                    {"", noveltyVariantsChk_}, {"Threads", noveltyThreadsSpin_}}));
+  noveltySeedLbl_ = new QLabel(noveltyPanel_);
+  noveltySeedLbl_->setToolTip("Seeds of the runs are derived from seed_base of the Global settings, as in every other "
+                              "mode.\nEdit it in Settings -> Global -> seed_base.");
+  nLay->addRow("Seed", noveltySeedLbl_);
+
+  auto* nHint = new QLabel(
+    "Every method selected in the Methods list (the candidates) runs with its own settings, as in a normal run, "
+    "and is compared with every method of the Reference methods list on the problems of the Problems list (with "
+    "their dimensions, as in Batch run). Verdict per candidate: duplicate / behaviour-equivalent (no test can tell "
+    "its runs from a reference's beyond the margin), distinct (told apart from every reference) or inconclusive. "
+    "Results: Verdicts, Pairs, Feature profile, Distance matrix, Separation matrix, Clusters and Equivalence "
+    "classes tabs. Method: docs/novelty_mode.md.", noveltyPanel_);
+  nHint->setWordWrap(true);
+  nLay->addRow(nHint);
+}
+batchLay->addWidget(noveltyPanel_, 0);
+noveltyPanel_->setVisible(false);
 
 // batchPanel_ goes into the outer expanding layout (not the form) so it
 // fills all available vertical space when the Selection area is maximized.
@@ -1115,12 +1495,13 @@ topBoxOuterLay->addWidget(moPanel_, 1);
 
     if (runModeBox_) {
       // Only force-switch to Batch run if we're somewhere that doesn't
-      // already show the batch selection lists. Both Batch run (1) and the
-      // unified pipeline mode (5) use these same lists -- loading a
+      // already show the batch selection lists. Batch run (1), the
+      // unified pipeline mode (5), portfolio (7) and the integrity audit (8) use these same lists -- loading a
       // selection while already in either one should just populate the
       // lists in place, not yank the user out of the pipeline mode.
       const int currentMode = runModeBox_->currentData().toInt();
-      const bool alreadyUsesBatchLists = (currentMode == 1 || currentMode == 5);
+      const bool alreadyUsesBatchLists = (currentMode == 1 || currentMode == 5 || currentMode == 7 || currentMode == 8 ||
+                                          currentMode == 9);
       if (!alreadyUsesBatchLists) {
         const int batchIndex = runModeBox_->findData(1);
         if (batchIndex >= 0) runModeBox_->setCurrentIndex(batchIndex);
@@ -1144,7 +1525,7 @@ topBoxOuterLay->addWidget(moPanel_, 1);
       }
       for (int i = 0; i < batchMethodsList_->count(); ++i) {
         if (auto* it = batchMethodsList_->item(i); it && it->isSelected()) {
-          batchMethodsList_->setCurrentItem(it);
+          batchMethodsList_->setCurrentItem(it, QItemSelectionModel::NoUpdate);
           break;
         }
       }
@@ -1403,7 +1784,7 @@ topBoxOuterLay->addWidget(moPanel_, 1);
   loadExperimentCsvBtn_ = new QPushButton("Load experiment CSV...", outBox);
   loadExperimentCsvBtn_->setIcon(selectCfgBtn_ ? selectCfgBtn_->icon() : style()->standardIcon(QStyle::SP_DialogOpenButton));
   loadExperimentCsvBtn_->setIconSize(QSize(18, 18));
-  loadExperimentCsvBtn_->setToolTip("Load a previously saved experiment CSV. In Batch mode, if the selected folder contains batch summary CSV files, the whole batch is reconstructed. In either Sensitivity mode, if the folder contains sensitivity_*.csv files, one tab per problem is reconstructed.");
+  loadExperimentCsvBtn_->setToolTip("Load a previously saved experiment CSV. In Single run mode, a convergence CSV opens as one tab; in Portfolio, Integrity audit or Novelty mode, pick any result file of a run (e.g. <prefix>_summary.csv, <prefix>_audit_report.csv or <prefix>_report.csv) and the whole run is reconstructed; in Multi-objective mode, pick a *_pareto.csv. In Batch mode, if the selected folder contains batch summary CSV files, the whole batch is reconstructed. In either Sensitivity mode, if the folder contains sensitivity_*.csv files, one tab per problem is reconstructed.");
   reloadConvergenceBtn_ = new QPushButton("Refresh plots", outBox);
   reloadConvergenceBtn_->setIcon(style()->standardIcon(QStyle::SP_BrowserReload));
   reloadConvergenceBtn_->setIconSize(QSize(18, 18));
@@ -2593,9 +2974,9 @@ outputMaxBtn_->setFlat(true);
         QSignalBlocker b1(batchMethodsList_);
         if (auto* sm = batchMethodsList_->selectionModel()) {
           QSignalBlocker b2(sm);
-          batchMethodsList_->setCurrentItem(firstSelectedMethod);
+          batchMethodsList_->setCurrentItem(firstSelectedMethod, QItemSelectionModel::NoUpdate);
         } else {
-          batchMethodsList_->setCurrentItem(firstSelectedMethod);
+          batchMethodsList_->setCurrentItem(firstSelectedMethod, QItemSelectionModel::NoUpdate);
         }
       }
     }
@@ -2878,6 +3259,111 @@ outputMaxBtn_->setFlat(true);
     const QFileInfo fi(csvPath);
 
     const int curMode = runModeBox_ ? runModeBox_->currentData().toInt() : 0;
+
+    // Novelty mode: same idea as the audit below -- any of the run's files
+    // gives its prefix, and the whole run is rebuilt from the files.
+    if (curMode == 9) {
+      const QString name = fi.fileName();
+      static const char* const kSuffixes[] = {"_report.csv", "_pairs.csv", "_feature_profile.csv", "_runs.csv",
+                                              "_fingerprints.csv", "_separation_matrix.csv", "_distance_matrix.csv",
+                                              "_clusters.csv", "_classes.csv"};
+      QString prefix;
+      for (const char* suf : kSuffixes) {
+        const QString s = QString::fromLatin1(suf);
+        if (name.endsWith(s, Qt::CaseInsensitive)) { prefix = name.left(name.size() - s.size()); break; }
+      }
+      if (prefix.isEmpty()) {
+        QMessageBox::warning(this, "Load experiment CSV",
+          "Select one of the novelty result files (e.g. <prefix>_report.csv).");
+        return;
+      }
+      const int tabIndex = createOutputRunTab(QString("novelty [%1]").arg(prefix), QString(), 0);
+      if (tabIndex < 0) return;
+      if (auto* tab = outputTab(tabIndex)) {
+        tab->runtimeWorkingDir = fi.absolutePath();
+        tab->noveltyOutPrefix = prefix;
+        if (tab->log) tab->log->append(QString("Loaded external experiment files with prefix:\n%1").arg(fi.absoluteDir().filePath(prefix)));
+      }
+      lastRuntimeWorkingDir_ = fi.absolutePath();
+      outputTabs_->setCurrentIndex(tabIndex);
+      activeOutputRunIndex_ = tabIndex;
+      tryLoadNoveltyForTab(tabIndex);
+      statusBar()->showMessage(QString("Loaded novelty results: %1").arg(prefix), 5000);
+      return;
+    }
+    // Modes whose results are not a batch/sensitivity folder: rebuild one tab
+    // from the files a finished run left behind (same loaders as a live run).
+    if (curMode == 7 || curMode == 8) {
+      const bool audit = (curMode == 8);
+      const QString name = fi.fileName();
+      const QStringList suffixes = audit
+        ? QStringList{"_audit_report.csv", "_center_bias_tests.csv", "_center_bias.csv", "_structural_bias_tests.csv",
+                      "_structural_bias.csv", "_integrity.csv", "_behaviour_distance.csv", "_behaviour_clusters.csv", "_behaviour.csv"}
+        : QStringList{"_summary.csv", "_segments.csv", "_method_usage.csv", "_aggregate.csv", "_overall_ranking.csv",
+                      "_overall_wilcoxon.csv", "_ranking.csv"};
+      QString prefix;
+      for (const QString& suf : suffixes) {
+        if (name.endsWith(suf, Qt::CaseInsensitive)) { prefix = name.left(name.size() - suf.size()); break; }
+      }
+      if (prefix.isEmpty()) {
+        QMessageBox::warning(this, "Load experiment CSV",
+          audit ? "Select one of the audit result files (e.g. <prefix>_audit_report.csv)."
+                : "Select one of the portfolio result files (e.g. <prefix>_summary.csv).");
+        return;
+      }
+      const QString title = audit ? QString("audit [%1]").arg(prefix) : QString("portfolio [%1]").arg(prefix);
+      const int tabIndex = createOutputRunTab(title, QString(), 0);
+      if (tabIndex < 0) return;
+      if (auto* tab = outputTab(tabIndex)) {
+        tab->runtimeWorkingDir = fi.absolutePath();
+        if (audit) tab->auditOutPrefix = prefix; else { tab->portfolioOutPrefix = prefix; tab->portfolioMultiProblem = prefix.startsWith("portfolio_multi"); }
+        if (tab->log) tab->log->append(QString("Loaded external experiment files with prefix:\n%1").arg(fi.absoluteDir().filePath(prefix)));
+      }
+      lastRuntimeWorkingDir_ = fi.absolutePath();
+      outputTabs_->setCurrentIndex(tabIndex);
+      activeOutputRunIndex_ = tabIndex;
+      if (audit) tryLoadAuditForTab(tabIndex); else tryLoadPortfolioForTab(tabIndex);
+      statusBar()->showMessage(QString("Loaded %1 results: %2").arg(audit ? "audit" : "portfolio", prefix), 5000);
+      return;
+    }
+    if (curMode == 4) {
+      // Multi-objective: "<method>_<problem>_d<dim>_multi_..._pareto.csv".
+      static const QRegularExpression re(QStringLiteral(R"(^(.+)_d(\d+)_multi_.*_pareto\.csv$)"),
+                                          QRegularExpression::CaseInsensitiveOption);
+      const auto m = re.match(fi.fileName());
+      if (!m.hasMatch()) {
+        QMessageBox::warning(this, "Load experiment CSV",
+          "Select a Pareto file written by a multi-objective run "
+          "(<method>_<problem>_d<dim>_multi_..._pareto.csv).");
+        return;
+      }
+      const QString head = m.captured(1);
+      const int dim = m.captured(2).toInt();
+      // The method name may itself contain '_'; take the longest known method that fits.
+      QString method, problem;
+      if (methodBox_) {
+        for (int i = 0; i < methodBox_->count(); ++i) {
+          const QString ms = methodBox_->itemData(i).toString().trimmed();
+          if (!ms.isEmpty() && head.startsWith(ms + "_", Qt::CaseInsensitive) && ms.size() > method.size()) {
+            method = ms; problem = head.mid(ms.size() + 1);
+          }
+        }
+      }
+      if (method.isEmpty()) {
+        const int cut = head.indexOf('_');
+        method = head.left(cut); problem = head.mid(cut + 1);
+      }
+      const int tabIndex = createMultiObjectiveOutputTab(method, problem, dim);
+      if (tabIndex < 0) return;
+      if (auto* tab = outputTab(tabIndex)) tab->runtimeWorkingDir = fi.absolutePath();
+      lastRuntimeWorkingDir_ = fi.absolutePath();
+      outputTabs_->setCurrentIndex(tabIndex);
+      activeOutputRunIndex_ = tabIndex;
+      loadParetoCsvIntoTab(tabIndex, fi.absoluteFilePath());
+      statusBar()->showMessage(QString("Loaded Pareto front: %1").arg(fi.fileName()), 5000);
+      return;
+    }
+
     if (curMode == 2 || curMode == 3) {
       if (loadExternalSensitivityFromDirectory(fi.absolutePath(), fi.absoluteFilePath())) {
         return;
@@ -3215,7 +3701,9 @@ void MainWindow::assembleMainTabs(QWidget* central, QVBoxLayout* rootLay, QWidge
     "Multi-objective",
     "Meta-dataset pipeline",
     "NN landscape",
-    "Portfolio"
+    "Portfolio",
+    "Integrity audit",
+    "Novelty"
   };
   modePages_.clear();
   for (int mode = 0; mode < kModeTabCount; ++mode) {
@@ -3423,6 +3911,8 @@ QWidget* MainWindow::buildHelpPage() {
       "<tr><td><b>Meta-dataset pipeline</b></td><td>&nbsp;&nbsp;Batch runs, landscape (ELA) features and machine-learning models in stages.</td></tr>"
       "<tr><td><b>NN landscape</b></td><td>&nbsp;&nbsp;Neural-network loss landscape and generalization-gap experiments.</td></tr>"
       "<tr><td><b>Portfolio</b></td><td>&nbsp;&nbsp;Dynamic switching between several methods during a run.</td></tr>"
+      "<tr><td><b>Integrity audit</b></td><td>&nbsp;&nbsp;Checks methods for centre and structural bias, budget accounting, out-of-box evaluations, reproducibility and result consistency.</td></tr>"
+      "<tr><td><b>Novelty</b></td><td>&nbsp;&nbsp;Tests whether each method behaves like an established one (re-skinned PSO, DE, GA, ...): distinct, equivalent or inconclusive, with the methods' behavioural distances.</td></tr>"
       "<tr><td><b>Code Wizard</b></td><td>&nbsp;&nbsp;Create, delete and open the source files of methods and problems.</td></tr>"
       "<tr><td><b>Settings</b></td><td>&nbsp;&nbsp;Global, termination, initialization, method and sensitivity settings (the .cfg file).</td></tr>"
       "</table>", inner, true));
@@ -3617,11 +4107,15 @@ void MainWindow::applyModeSpecificSelectionUi(int mode) {
   const bool isMultiObjective = (mode == 4);   // own panel; ignores [global].runs
   const bool isNNLandscape    = (mode == 6);   // own dataset/optimizer lists
 
-  // "Runs" (read-only copy of [global].runs): not used by Multi-objective runs.
+  const bool isAudit          = (mode == 8);   // own run counts (audit panel)
+  const bool isNovelty        = (mode == 9);   // own run count (novelty panel)
+
+  // "Runs" (read-only copy of [global].runs): not used by Multi-objective
+  // runs, the Integrity audit nor the Novelty mode.
   if (auto* runsLbl = findChild<QLabel*>("selectionRunsLbl")) {
-    runsLbl->setVisible(!isMultiObjective);
+    runsLbl->setVisible(!isMultiObjective && !isAudit && !isNovelty);
     if (selectionForm_) {
-      if (auto* lbl = selectionForm_->labelForField(runsLbl)) lbl->setVisible(!isMultiObjective);
+      if (auto* lbl = selectionForm_->labelForField(runsLbl)) lbl->setVisible(!isMultiObjective && !isAudit && !isNovelty);
     }
   }
   // "Refresh lists" reloads the factory method/problem lists, which the
@@ -3650,7 +4144,7 @@ void MainWindow::applyModeWorkspaceSizes(int mode) {
       // sensitivity, pipeline, portfolio): ~40% so the Output keeps most of
       // the room; the NN-landscape form is tall, so it gets ~60%.
       const int hint = selectionBox_->sizeHint().height();
-      const bool listMode = (mode == 1 || mode == 2 || mode == 5 || mode == 7);
+      const bool listMode = (mode == 1 || mode == 2 || mode == 5 || mode == 7 || mode == 8 || mode == 9);
       if (mode == 6)       sel = std::min(hint, total * 60 / 100);
       else if (listMode)   sel = std::min(hint, total * 40 / 100);
       else                 sel = hint;
@@ -3751,13 +4245,41 @@ QStringList MainWindow::runOutputFolders() const {
   return list;
 }
 
+// Name of the small marker file that records which run mode wrote the files
+// of an optimsolution_gui_run folder. It is not itself an output file.
+static const char* const kModeMarkerName = ".optimsolution_mode";
+
 int MainWindow::countFilesIn(const QStringList& folders) const {
   int n = 0;
   for (const QString& f : folders) {
     QDirIterator it(f, QDir::Files | QDir::Hidden | QDir::System, QDirIterator::Subdirectories);
-    while (it.hasNext()) { it.next(); ++n; }
+    while (it.hasNext()) {
+      it.next();
+      if (it.fileName() == QLatin1String(kModeMarkerName)) continue;
+      ++n;
+    }
   }
   return n;
+}
+
+int MainWindow::readModeMarker(const QString& folder) const {
+  QFile f(QDir(folder).filePath(QString::fromLatin1(kModeMarkerName)));
+  if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) return -1;
+  const QString first = QString::fromUtf8(f.readLine()).trimmed();   // "mode=<n>"
+  if (!first.startsWith("mode=")) return -1;
+  bool ok = false;
+  const int m = first.mid(5).toInt(&ok);
+  return (ok && m >= 0 && m < kModeTabCount) ? m : -1;
+}
+
+void MainWindow::writeModeMarker(int mode) const {
+  if (mode < 0 || mode >= kModeTabCount) return;
+  const QString name = mainTabs_ ? mainTabs_->tabText(mode) : QString::number(mode);
+  for (const QString& root : runOutputFolders()) {
+    QFile f(QDir(root).filePath(QString::fromLatin1(kModeMarkerName)));
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate)) continue;
+    f.write(QString("mode=%1\nname=%2\n").arg(mode).arg(name).toUtf8());
+  }
 }
 
 bool MainWindow::guardedStart(int mode, const std::function<void()>& starter) {
@@ -3789,12 +4311,33 @@ bool MainWindow::guardedStart(int mode, const std::function<void()>& starter) {
     for (int m = 0; m < kModeTabCount; ++m) {
       if (m != mode && modeHasResults_[m]) otherModes.insert(m);
     }
+    // BUGFIX (files of an earlier session): the check above only knows the
+    // modes run in THIS session, so after restarting the GUI the files of
+    // another mode were silently mixed with the new experiment. Every folder
+    // now carries a marker naming the mode that wrote its files; a folder
+    // with files and no marker (written by an older version or outside this
+    // GUI) is reported as "mode unknown", unless a mode of this session owns it.
+    bool anyThisSession = false;
+    for (int m = 0; m < kModeTabCount; ++m) anyThisSession = anyThisSession || modeHasResults_[m];
+    for (const QString& root : folders) {
+      if (countFilesIn(QStringList{root}) == 0) continue;
+      const int owner = readModeMarker(root);
+      if (owner >= 0) {
+        if (owner != mode) otherModes.insert(owner);
+      } else if (!anyThisSession) {
+        otherModes.insert(-1);
+      }
+    }
   }
 
   auto startAndRemember = [&]() {
     const int tabsBefore = int(outputRuns_.size());
     starter();
-    if (isRunBusy() || int(outputRuns_.size()) != tabsBefore) modeHasResults_[mode] = true;
+    if (isRunBusy() || int(outputRuns_.size()) != tabsBefore) {
+      modeHasResults_[mode] = true;
+      lastStartedMode_ = mode;
+      writeModeMarker(mode);
+    }
   };
 
   if (otherModes.isEmpty()) {
@@ -3808,8 +4351,10 @@ bool MainWindow::guardedStart(int mode, const std::function<void()>& starter) {
   std::sort(sorted.begin(), sorted.end());
   for (int m : sorted) {
     const int n = tabsPerMode.value(m, 0);
+    const QString modeName = (m < 0) ? QString("An earlier session (mode unknown)")
+                                     : (mainTabs_ ? mainTabs_->tabText(m) : QString::number(m));
     modeNames << QString::fromUtf8("  • %1%2")
-                   .arg(mainTabs_ ? mainTabs_->tabText(m) : QString::number(m))
+                   .arg(modeName)
                    .arg(n > 0 ? QString(" (%1 output tab(s))").arg(n) : QString(" (output files)"));
   }
   QString text = QString("Experiments from another mode are still in the Output area:\n\n%1\n\n"
@@ -3893,6 +4438,8 @@ bool MainWindow::guardedStart(int mode, const std::function<void()>& starter) {
   for (int m = 0; m < kModeTabCount; ++m) modeHasResults_[m] = false;
   for (int m = 0; m < kModeTabCount; ++m) if (otherModes.contains(m)) modeStatusText_[m].clear();
   modeHasResults_[mode] = true;
+  lastStartedMode_ = mode;
+  writeModeMarker(mode);
 
   const QString msg = leftovers
     ? QString("Earlier experiments removed; some old files could not be deleted (see the *_discard_tmp folder next to optimsolution_gui_run).")

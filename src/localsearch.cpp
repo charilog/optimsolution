@@ -1,6 +1,7 @@
 #include "optimizer.h"
 #include "problem.h"
 #include "config.h"
+#include "methods/shadeils.h"   // shadeils_detail::lbfgsb (L-BFGS-B 3.0 port)
 #include "localsearch.h"   // brings in inline dot / l2norm / project_to_bounds / backtrackingArmijo
 
 #include <vector>
@@ -1069,6 +1070,10 @@ std::pair<Vec, double> localNCG(Problem* prob, std::mt19937_64& /*rng*/, const V
         bool   zIsZero = true;
 
         for (int it = 0; it < max_cg; ++it) {
+            // Each Hessian-vector product costs a gradient (2*D evaluations
+            // when it is a finite difference): stop the inner CG loop at the
+            // evaluation cap (it used to run on, e.g. 26937 of 24000).
+            if (maxEvalsCap > 0 && (long long)prob->calls() >= maxEvalsCap) break;
             if (!hessVec(x, g, dcg, blocked, Hd)) break;
             const double dHd = dot(dcg, Hd);
             if (dHd <= curv_eps * dot(dcg, dcg)) break;   // non-positive curvature
@@ -1222,6 +1227,209 @@ std::pair<Vec, double> localAdam(Problem* prob, std::mt19937_64& /*rng*/, const 
     return { best_x, best_f };
 }
 
+// =====================================================================
+//  Local searches used by the large-scale (LSGO) hybrids
+//  ---------------------------------------------------------------------
+//  mtsls1 : MTS-LS1, Tseng & Chen (CEC 2008), Local Search 1 of MTS
+//  sw     : Solis & Wets (1981) adaptive random search, as used in
+//           MA-SW-Chains (Molina et al., 2010) and MOS (LaTorre, 2013)
+//  lbfgsb : L-BFGS-B 3.0 (Zhu, Byrd, Lu & Nocedal), the port used by SHADE-ILS
+//           (forward-difference gradient, scipy defaults)
+//  All three are derivative-free from the framework's point of view (no
+//  prob->gradient() call), project onto the box, and respect both their
+//  own [section] max_evals and the run cap maxEvalsCap.
+// =====================================================================
+namespace {
+// Per-call evaluation limit: [section] max_evals (0 = only the run cap).
+struct EvalGate {
+    Problem* prob; long long start; long long own; long long cap; bool hit{false};
+    bool ok() {
+        if (own > 0 && prob->calls() - start >= own) { hit = true; return false; }
+        if (cap > 0 && prob->calls() >= cap)          { hit = true; return false; }
+        return true;
+    }
+};
+inline double boxWidth(const Problem* prob, size_t j, double fallback) {
+    const double L = prob->lb()[j], U = prob->ub()[j];
+    return (std::isfinite(L) && std::isfinite(U) && U > L) ? (U - L) : fallback;
+}
+} // namespace
+
+// ----- MTS-LS1 (Tseng & Chen 2008, Fig. "Local Search 1") -----
+//  SR_i starts at 0.5*(U_i-L_i). Each sweep visits every coordinate:
+//  x_i -= SR_i; if not better and strictly worse: x_i = old + 0.5*SR_i.
+//  variant=sweep: a sweep without any improvement halves SR (the original
+//  "Improve" flag logic); variant=dim (default): SR_i halves whenever
+//  coordinate i fails (MOS / SHADE-ILS form). SR < 1e-15 resets to 0.4*(U-L).
+std::pair<Vec, double> localMTSLS1(Problem* prob, std::mt19937_64& rng, const Vec& x0,
+                                   const std::string& section, int maxItersOverride,
+                                   long long maxEvalsCap)
+{
+    auto kv = loadKV(section);
+    const int    MAX_SWEEPS = (maxItersOverride > 0) ? maxItersOverride : getInt(kv, "max_iters", 0);
+    const long long OWN     = (long long)getDouble(kv, "max_evals", 25000);
+    const double sr_init    = getDouble(kv, "sr_init", 0.5);
+    const double sr_reset   = getDouble(kv, "sr_reset", 0.4);
+    const double sr_min     = getDouble(kv, "sr_min", 1e-15);
+    const int    shuffle    = getInt(kv, "shuffle", 0);   // 0: coordinates in order (paper)
+    // variant: "dim"   -> SR_i is halved as soon as coordinate i fails (the
+    //                     MTS-LS1 of MOS (LaTorre 2013) and SHADE-ILS (2018),
+    //                     the form used by the LSGO winners; default)
+    //          "sweep" -> SR is halved only after a whole sweep without any
+    //                     improvement (Tseng & Chen 2008, literal)
+    std::string variant = "dim";
+    { auto it = kv.find("variant"); if (it != kv.end()) { variant = it->second;
+        for (char& c : variant) c = (char)std::tolower((unsigned char)c);
+        variant.erase(0, variant.find_first_not_of(" \t")); variant.erase(variant.find_last_not_of(" \t") + 1); } }
+    const bool perDim = (variant != "sweep");
+
+    const int D = (int)x0.size();
+    EvalGate gate{prob, prob->calls(), OWN, maxEvalsCap};
+    Vec x = x0; project_to_bounds(x, prob);
+    if (!gate.ok()) return { x, std::numeric_limits<double>::infinity() };
+    double fx = prob->evaluate(x);
+    if (!std::isfinite(fx)) fx = std::numeric_limits<double>::infinity();
+
+    Vec SR(D);
+    for (int j = 0; j < D; ++j) SR[j] = sr_init * boxWidth(prob, j, 1.0);
+    std::vector<int> order(D);
+    for (int j = 0; j < D; ++j) order[j] = j;
+
+    bool improved = true;
+    for (int sweep = 0; (MAX_SWEEPS <= 0 || sweep < MAX_SWEEPS); ++sweep) {
+        if (!improved && !perDim) {
+            for (int j = 0; j < D; ++j) {
+                SR[j] *= 0.5;
+                if (SR[j] < sr_min) SR[j] = sr_reset * boxWidth(prob, j, 1.0);
+            }
+        }
+        improved = false;
+        if (shuffle) std::shuffle(order.begin(), order.end(), rng);
+        for (int t = 0; t < D; ++t) {
+            const int i = order[t];
+            const double old = x[i];
+            if (!gate.ok()) return { x, fx };
+            x[i] = old - SR[i];
+            project_to_bounds(x, prob);
+            // At the lower bound the clipped step does not move at all; the
+            // literal "try +SR/2 only if worse" rule then froze such
+            // coordinates at the bound forever (found on CEC'13 LSGO F1).
+            // A non-move is treated as a failure, without spending an
+            // evaluation on it.
+            const bool moved = (x[i] != old);
+            double fn = moved ? prob->evaluate(x) : fx;
+            if (moved && fn < fx) { fx = fn; improved = true; continue; }
+            x[i] = old;
+            if (!moved || fn > fx) {
+                if (!gate.ok()) return { x, fx };
+                x[i] = old + 0.5 * SR[i];
+                project_to_bounds(x, prob);
+                fn = prob->evaluate(x);
+                if (fn < fx) { fx = fn; improved = true; continue; }
+                x[i] = old;
+            }
+            if (perDim) {   // coordinate i failed in both directions
+                SR[i] *= 0.5;
+                if (SR[i] < sr_min) SR[i] = sr_reset * boxWidth(prob, i, 1.0);
+            }
+        }
+    }
+    return { x, fx };
+}
+
+// ----- Solis & Wets (1981) -----
+//  dif ~ N(0, rho^2 I); try x+bias+dif, then x-bias-dif; bias update
+//  0.2b+0.4(dif+b) / b-0.4(dif+b) / 0.5b. rho doubles after max_success
+//  consecutive successes and halves after max_failed consecutive failures;
+//  rho < rho_min resets it to the initial value (as in MOS).
+std::pair<Vec, double> localSolisWets(Problem* prob, std::mt19937_64& rng, const Vec& x0,
+                                      const std::string& section, int maxItersOverride,
+                                      long long maxEvalsCap)
+{
+    auto kv = loadKV(section);
+    const int    MAX_ITERS = (maxItersOverride > 0) ? maxItersOverride : getInt(kv, "max_iters", 0);
+    const long long OWN    = (long long)getDouble(kv, "max_evals", 25000);
+    const double rho_frac  = getDouble(kv, "rho", 0.1);       // fraction of the box width
+    const double rho_minf  = getDouble(kv, "rho_min", 1e-12); // fraction of the box width
+    const int    max_succ  = getInt(kv, "max_success", 5);
+    const int    max_fail  = getInt(kv, "max_failed", 3);
+
+    const int D = (int)x0.size();
+    double width = 0.0;
+    for (int j = 0; j < D; ++j) width += boxWidth(prob, j, 1.0);
+    width = (D > 0) ? width / D : 1.0;
+    const double rho0 = rho_frac * width, rho_min = rho_minf * width;
+
+    EvalGate gate{prob, prob->calls(), OWN, maxEvalsCap};
+    Vec x = x0; project_to_bounds(x, prob);
+    if (!gate.ok()) return { x, std::numeric_limits<double>::infinity() };
+    double fx = prob->evaluate(x);
+    if (!std::isfinite(fx)) fx = std::numeric_limits<double>::infinity();
+
+    std::normal_distribution<double> N01(0.0, 1.0);
+    Vec bias(D, 0.0), dif(D), y(D);
+    double rho = rho0;
+    int succ = 0, fail = 0;
+    for (int it = 0; (MAX_ITERS <= 0 || it < MAX_ITERS); ++it) {
+        if (!gate.ok()) break;
+        for (int j = 0; j < D; ++j) { dif[j] = rho * N01(rng); y[j] = x[j] + bias[j] + dif[j]; }
+        project_to_bounds(y, prob);
+        double fy = prob->evaluate(y);
+        if (fy < fx) {
+            x = y; fx = fy;
+            for (int j = 0; j < D; ++j) bias[j] = 0.2 * bias[j] + 0.4 * (dif[j] + bias[j]);
+            ++succ; fail = 0;
+        } else {
+            if (!gate.ok()) break;
+            for (int j = 0; j < D; ++j) y[j] = x[j] - bias[j] - dif[j];
+            project_to_bounds(y, prob);
+            fy = prob->evaluate(y);
+            if (fy < fx) {
+                x = y; fx = fy;
+                for (int j = 0; j < D; ++j) bias[j] = bias[j] - 0.4 * (dif[j] + bias[j]);
+                ++succ; fail = 0;
+            } else {
+                for (int j = 0; j < D; ++j) bias[j] *= 0.5;
+                ++fail; succ = 0;
+            }
+        }
+        if (succ >= max_succ) { rho *= 2.0; succ = 0; }
+        else if (fail >= max_fail) { rho *= 0.5; fail = 0; }
+        if (rho < rho_min) { rho = rho0; std::fill(bias.begin(), bias.end(), 0.0); }
+    }
+    return { x, fx };
+}
+
+// ----- L-BFGS-B (bounds handled natively, gradient by forward differences) -----
+std::pair<Vec, double> localLBFGSB(Problem* prob, std::mt19937_64& /*rng*/, const Vec& x0,
+                                   const std::string& section, int /*maxItersOverride*/,
+                                   long long maxEvalsCap)
+{
+    auto kv = loadKV(section);
+    long long OWN = (long long)getDouble(kv, "max_evals", 25000);
+    shadeils_detail::LbfgsbOptions opt;
+    opt.m     = getInt   (kv, "m",     opt.m);
+    opt.eps   = getDouble(kv, "eps",   opt.eps);
+    opt.pgtol = getDouble(kv, "pgtol", opt.pgtol);
+    opt.factr = getDouble(kv, "factr", opt.factr);
+
+    EvalGate gate{prob, prob->calls(), OWN, maxEvalsCap};
+    Vec x = x0; project_to_bounds(x, prob);
+    if (!gate.ok()) return { x, std::numeric_limits<double>::infinity() };
+    double fx = prob->evaluate(x);
+    if (!std::isfinite(fx)) fx = std::numeric_limits<double>::infinity();
+    Vec lb = prob->lb(), ub = prob->ub();
+    const long long inner = (OWN > 0) ? OWN - 1 : std::numeric_limits<long long>::max() / 4;
+    auto f = [&](const Vec& v) -> double {
+        const double r = prob->evaluate(v);
+        return std::isfinite(r) ? r : std::numeric_limits<double>::max();
+    };
+    auto budget = [&]() { return gate.ok(); };
+    auto r = shadeils_detail::lbfgsb(f, x, fx, lb, ub, inner, opt, budget);
+    if (r.x.empty() || !(r.f < fx)) return { x, fx };
+    return { r.x, r.f };
+}
+
 // ===== runLocalSearch (dispatcher) =====
 std::pair<Vec, double> runLocalSearch(const std::string& method,
                                       Problem*           prob,
@@ -1240,6 +1448,12 @@ std::pair<Vec, double> runLocalSearch(const std::string& method,
     if (m == "cg")    return localCG   (prob, rng, x0, "cg",    maxItersOverride, maxEvalsCap);
     if (m == "ncg")   return localNCG  (prob, rng, x0, "ncg",   maxItersOverride, maxEvalsCap);
     if (m == "adam")  return localAdam (prob, rng, x0, "adam",  maxItersOverride, maxEvalsCap);
+    if (m == "mtsls1" || m == "mts-ls1" || m == "mts_ls1")
+                      return localMTSLS1(prob, rng, x0, "mtsls1", maxItersOverride, maxEvalsCap);
+    if (m == "sw" || m == "solis" || m == "soliswets" || m == "solis-wets")
+                      return localSolisWets(prob, rng, x0, "sw", maxItersOverride, maxEvalsCap);
+    if (m == "lbfgsb" || m == "l-bfgs-b")
+                      return localLBFGSB(prob, rng, x0, "lbfgsb", maxItersOverride, maxEvalsCap);
 
     // Unknown method: fallback, no-op local search
     return { x0, prob->evaluate(x0) };

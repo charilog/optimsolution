@@ -195,7 +195,7 @@ void PSAO::island_eval_and_update_(Island& I, int i){
     I.fX[i] = f;
     if (f < I.best_f){ I.best_f = f; I.best_x = I.X[i]; }
     if (f > I.worst_f){ I.worst_f = f; I.worst_x = I.X[i]; }
-    if (I.best_f < best_f_){ best_f_ = I.best_f; best_x_ = I.best_x; }
+    // (the global best is updated after the phase, see run_island_phase_())
 }
 
 void PSAO::island_recompute_worst_(Island& I){
@@ -219,6 +219,10 @@ void PSAO::island_sniffing_(Island& I){
 
     for (int i = 0; i < (int)I.X.size(); ++i){
         if (I.stopped) break;
+        // BUGFIX (budget): also checked BEFORE the evaluation; with the
+        // check after it alone, every island after the one that used the
+        // last evaluation still made one (found by --audit).
+        if (budget_checks_ && prob_->calls() >= max_evals_) break;
         for (int j = 0; j < D; ++j){
             double r1 = I.U01(I.rng_local);
             double r2 = I.U01(I.rng_local);
@@ -232,7 +236,7 @@ void PSAO::island_sniffing_(Island& I){
             if (I.X[i][j] > U[j]) I.X[i][j] = U[j];
         }
         island_eval_and_update_(I, i);
-        if (prob_->calls() >= max_evals_) return;
+        if (budget_checks_ && prob_->calls() >= max_evals_) return;
     }
 }
 
@@ -248,6 +252,10 @@ bool PSAO::island_trailing_(Island& I){
 
     for (int i = 0; i < (int)I.X.size(); ++i){
         if (I.stopped) break;
+        // BUGFIX (budget): also checked BEFORE the evaluation; with the
+        // check after it alone, every island after the one that used the
+        // last evaluation still made one (found by --audit).
+        if (budget_checks_ && prob_->calls() >= max_evals_) break;
 
         Vec xi = I.X[i];
         for (int j = 0; j < D; ++j){
@@ -264,10 +272,9 @@ bool PSAO::island_trailing_(Island& I){
             I.fX[i] = f;
 
             if (f < I.best_f){ I.best_f = f; I.best_x = I.X[i]; improved = true; }
-            if (I.best_f < best_f_){ best_f_ = I.best_f; best_x_ = I.best_x; }
         }
 
-        if (prob_->calls() >= max_evals_) break;
+        if (budget_checks_ && prob_->calls() >= max_evals_) break;
     }
 
     I.trail_sigma_k = std::max(1e-12, I.trail_sigma_k * trail_decay_);
@@ -285,6 +292,10 @@ void PSAO::island_random_(Island& I){
 
     for (int i = 0; i < (int)I.X.size(); ++i){
         if (I.stopped) break;
+        // BUGFIX (budget): also checked BEFORE the evaluation; with the
+        // check after it alone, every island after the one that used the
+        // last evaluation still made one (found by --audit).
+        if (budget_checks_ && prob_->calls() >= max_evals_) break;
 
         Vec xi = I.X[i];
         for (int j = 0; j < D; ++j){
@@ -303,10 +314,9 @@ void PSAO::island_random_(Island& I){
             I.fX[i] = f;
 
             if (f < I.best_f){ I.best_f = f; I.best_x = I.X[i]; }
-            if (I.best_f < best_f_){ best_f_ = I.best_f; best_x_ = I.best_x; }
         }
 
-        if (prob_->calls() >= max_evals_) break;
+        if (budget_checks_ && prob_->calls() >= max_evals_) break;
     }
 
     island_recompute_worst_(I);
@@ -361,6 +371,32 @@ void PSAO::parallel_for_islands_(const std::function<void(int)>& fn){
         pool.emplace_back([&, k]{ fn(k); });
     }
     for (auto &th : pool) th.join();
+}
+
+// -------------------------------------------------
+// run_island_phase_
+// -------------------------------------------------
+// BUGFIX (reproducibility + data race): the island phases used to run on
+// std::threads that (a) all checked the SHARED evaluation counter, so when
+// the budget ran out mid-phase which island stopped where depended on thread
+// timing, and (b) wrote the shared best_f_/best_x_ directly -- an unguarded
+// race on a std::vector. The same seed therefore gave different results.
+// A phase now runs in parallel only when the remaining budget certainly
+// covers it (one evaluation per member of every active island; no budget
+// checks are needed then, so the result is exactly the serial one);
+// otherwise it runs serially in island order with the usual checks. The
+// global best is updated from the islands afterwards, in island order.
+void PSAO::run_island_phase_(const std::function<void(int)>& fn){
+    long long need = 0;
+    for (const auto& I : isl_) if (!I.stopped) need += (long long)I.X.size();
+    const bool par = use_openmp_ && islands_ > 1 && (max_evals_ - prob_->calls()) >= need;
+    budget_checks_ = !par;
+    if (par) parallel_for_islands_(fn);
+    else     for (int k = 0; k < islands_; ++k) fn(k);
+    budget_checks_ = true;
+    for (const auto& I : isl_){
+        if (!I.best_x.empty() && I.best_f < best_f_){ best_f_ = I.best_f; best_x_ = I.best_x; }
+    }
 }
 
 // -------------------------------------------------
@@ -543,21 +579,21 @@ void PSAO::one_iteration(){
     }
 
     // 1) Sniffing
-    parallel_for_islands_([&](int k){
+    run_island_phase_([&](int k){
         auto& I = isl_[k];
         if (!I.stopped) island_sniffing_(I);
     });
     if (globally_stopped_ || prob_->calls() >= max_evals_) return;
 
     // 2) Trailing
-    parallel_for_islands_([&](int k){
+    run_island_phase_([&](int k){
         auto& I = isl_[k];
         if (!I.stopped) island_trailing_(I);
     });
     if (globally_stopped_ || prob_->calls() >= max_evals_) return;
 
     // 3) Random
-    parallel_for_islands_([&](int k){
+    run_island_phase_([&](int k){
         auto& I = isl_[k];
         if (!I.stopped) island_random_(I);
     });

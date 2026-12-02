@@ -16,8 +16,8 @@ namespace optimsolution {
  *   g1 = 61/x0^3 + 37/x1^3 + 19/x2^3 + 7/x3^3 + 1/x4^3 - 1
  *
  * Domain: 0.01<=xi<=100 for all i.
- * Known best (literature): f* ~= 1.33996 at
- *   x* ~= (6.0160, 5.3092, 4.4950, 3.4967, 2.1526).
+ * Optimum: f* = 1.339956361 at
+ *   x* ~= (6.0160, 5.3092, 4.4943, 3.5015, 2.1527).
  */
 class CantileverBeam : public Problem {
 public:
@@ -26,9 +26,12 @@ public:
 
 protected:
     double evaluate_core(const Vec& x) override;  // penalized objective
+    bool   hasConstraints() const override { return true; }
+    double constraintViolation(const Vec& x) override;  // 0 = feasible
     void   gradient_core(const Vec& x, Vec& g) override; // numeric forward diffs
 
 private:
+    double evaluateParts(const Vec& x, double& maxViol) const;  // objective + violation
     double w_pen_;
 
     static inline double clampd(double v, double lo, double hi) {

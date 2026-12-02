@@ -15,6 +15,7 @@ CrossInTray::CrossInTray()
     setCategory("continuous benchmark test function");
 
     setKnownGlobalOptimum(-2.06261);
+    setGlobalOptimumPrecision(5e-6); // f* published as -2.06261: known to +-5e-6
 }
 
 void CrossInTray::init(int /*dim*/)
@@ -26,6 +27,7 @@ void CrossInTray::init(int /*dim*/)
 
     Vec xopt = {1.3491, 1.3491};
     setKnownGlobalOptimum(-2.06261, xopt);
+    setGlobalOptimumPrecision(5e-6); // f* published as -2.06261: known to +-5e-6
 }
 
 double CrossInTray::evaluate_core(const Vec& x)

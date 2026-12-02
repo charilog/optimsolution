@@ -63,6 +63,18 @@ public:
     virtual Vec evaluateMultiCore(const Vec& x) { return { evaluate_core(x) }; }
 
     bool isMultiObjective() const { return numObjectives() >= 2; }
+
+    // ---------------- Constraints (optional) ----------------
+    // Problems that handle constraints through a penalty in evaluate_core()
+    // (the engineering design problems) report here how far x is from
+    // feasibility: the largest normalized violation of the original
+    // constraints, 0 = feasible. It does not count as an evaluation. The run
+    // summaries use it to report feasible runs, and a run only counts as a
+    // success when its best point is feasible (see include/success.h):
+    // with a soft (quadratic) penalty the best penalized value can lie
+    // slightly OUTSIDE the feasible region, even below the true optimum.
+    virtual bool   hasConstraints() const { return false; }
+    virtual double constraintViolation(const Vec& /*x*/) { return 0.0; }
     long long multiCalls() const { return multi_calls_; }
 
     Vec gradient(const Vec& x) {
@@ -86,7 +98,12 @@ public:
         finiteDifferenceGradient(x, g);
     }
 
-    long long calls() const      { return calls_; }
+    // Function evaluations used so far. Includes the evaluations spent by the
+    // default finite-difference gradient (see finiteDifferenceGradient()):
+    // those are real objective evaluations and count against the budget.
+    // Virtual so that forwarding wrappers (e.g. the trajectory proxy of the
+    // local methods) can report the evaluations of the problem they wrap.
+    virtual long long calls() const { return calls_; }
     long long gradCalls() const  { return grad_calls_; }
 
     void setMaxEvaluations(long long m) { max_evals_ = m; }
@@ -130,6 +147,15 @@ public:
     bool   hasKnownGlobalOptimum() const { return has_global_opt_; }
     double globalOptimum() const         { return f_global_opt_; }
     const Vec& globalArgOptimum() const  { return x_global_opt_; }
+
+    // Precision of the declared f*: half a unit of its last published digit
+    // when the literature value is rounded (e.g. Branin 0.397887 -> 5e-7),
+    // 0 when f* is exact. A run counts as successful when
+    //     f - f* <= success_tol + globalOptimumPrecision()
+    // so that a rounded f* slightly below the true minimum cannot make
+    // success impossible.
+    void   setGlobalOptimumPrecision(double p) { f_global_opt_prec_ = (p > 0.0 ? p : 0.0); }
+    double globalOptimumPrecision() const      { return f_global_opt_prec_; }
 
     // ---------------- Bounds helpers ----------------
     bool hasUniformBounds() const {
@@ -192,10 +218,22 @@ protected:
     // Central finite differences with a relative step h = 6e-6*max(1,|x_j|)
     // (~cbrt(machine eps)); forward/backward difference when x_j +- h would
     // leave [lb_j, ub_j].
+    //
+    // BUGFIX (budget): the 2*D objective evaluations of every finite-
+    // difference gradient used to be invisible -- they went straight to
+    // evaluate_core() and only the single gradient call was counted (in
+    // gradCalls()). A method with an in-run gradient local search (e.g. the
+    // default [de] section: local_rate = 0.05, lbfgs) therefore used up to
+    // twice the nominal max_evals while being compared against methods that
+    // had to stay within it. These evaluations are now added to calls(), so
+    // they count against the budget exactly like any other evaluation.
+    // (Analytic gradients written by a problem are still counted only in
+    // gradCalls().)
     void finiteDifferenceGradient(const Vec& x, Vec& g) {
         const int D = dimension();
         g.assign(D, 0.0);
         Vec xt = x;
+        long long nEval = 0;
         for (int j = 0; j < D && j < (int)x.size(); ++j) {
             const double xj = x[j];
             const double h  = 6.0e-6 * std::max(1.0, std::fabs(xj));
@@ -206,16 +244,23 @@ protected:
                 xt[j] = xj + h; const double fp = evaluate_core(xt);
                 xt[j] = xj - h; const double fm = evaluate_core(xt);
                 g[j] = (fp - fm) / (2.0 * h);
+                nEval += 2;
             } else if (canUp) {
                 const double f0 = evaluate_core(x);
                 xt[j] = xj + h; g[j] = (evaluate_core(xt) - f0) / h;
+                nEval += 2;
             } else if (canDown) {
                 const double f0 = evaluate_core(x);
                 xt[j] = xj - h; g[j] = (f0 - evaluate_core(xt)) / h;
+                nEval += 2;
             }
             if (!std::isfinite(g[j])) g[j] = 0.0;
             xt[j] = xj;
         }
+#ifdef _OPENMP
+#pragma omp atomic
+#endif
+        calls_ += nEval;
     }
 
     void setBounds(double lo, double hi) {
@@ -244,6 +289,7 @@ protected:
 
     bool has_global_opt_{false};
     double f_global_opt_{0.0};
+    double f_global_opt_prec_{0.0};
     Vec x_global_opt_;
 };
 

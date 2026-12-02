@@ -37,14 +37,17 @@ KV::const_iterator findKey(const KV& kv, const std::string& k) {
 } // namespace
 
 int MethodConfig::getInt(const std::string& k, int def) const {
+    if (accessed) accessed->insert(lowerKey(k));
     auto it = findKey(kv, k); if (it==kv.end()) return def;
     try { return std::stoi(it->second); } catch (...) { return def; }
 }
 double MethodConfig::getDbl(const std::string& k, double def) const {
+    if (accessed) accessed->insert(lowerKey(k));
     auto it = findKey(kv, k); if (it==kv.end()) return def;
     try { return std::stod(it->second); } catch (...) { return def; }
 }
 bool MethodConfig::getBool(const std::string& k, bool def) const {
+    if (accessed) accessed->insert(lowerKey(k));
     auto it = findKey(kv, k); if (it==kv.end()) return def;
     std::string v = it->second; std::transform(v.begin(), v.end(), v.begin(), ::tolower);
     if (v=="1" || v=="true" || v=="yes" || v=="on") return true;
@@ -52,6 +55,7 @@ bool MethodConfig::getBool(const std::string& k, bool def) const {
     return def;
 }
 std::string MethodConfig::getStr(const std::string& k, const std::string& def) const {
+    if (accessed) accessed->insert(lowerKey(k));
     auto it = findKey(kv, k); if (it==kv.end()) return def;
     return it->second;
 }

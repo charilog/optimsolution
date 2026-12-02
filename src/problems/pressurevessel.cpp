@@ -6,8 +6,14 @@ namespace optimsolution {
 
 namespace { constexpr double PV_PI = 3.141592653589793238462643383279502884; }
 
+// Penalty weight. BUGFIX: it was 1e6; with a quadratic penalty the best
+// penalized point then lay clearly OUTSIDE the feasible region (pressure
+// vessel: violation 3.6e-3 and f = 5864.7 < f* = 5885.3; speed reducer 6.9e-4;
+// three-bar truss 6.6e-5), so the "best" results were infeasible designs.
+// With 1e12 the best penalized point is feasible to ~1e-9 and equals the
+// known optimum.
 PressureVessel::PressureVessel()
-    : w_pen_(1.0e6)
+    : w_pen_(1.0e12)
 {
     setName("pressurevessel");
     setFullName("Pressure Vessel Design");
@@ -15,7 +21,8 @@ PressureVessel::PressureVessel()
     setSeparability("non-separable");
     setCategory("mechanical engineering design benchmark");
 
-    setKnownGlobalOptimum(6059.71);
+    setKnownGlobalOptimum(5885.3327736);
+    setGlobalOptimumPrecision(1e-6);
 }
 
 void PressureVessel::init(int /*dim*/) {
@@ -25,11 +32,33 @@ void PressureVessel::init(int /*dim*/) {
     Vec hi = {99.0, 99.0, 200.0, 200.0};
     setBounds(lo, hi);
 
-    Vec xopt = {0.8125, 0.4375, 42.0984, 176.6366};
-    setKnownGlobalOptimum(6059.71, xopt);
+    // CORRECTION: f* used to be 6059.71 at (0.8125, 0.4375, 42.0984,
+    // 176.6366) -- the optimum of the DISCRETE classic version (Ts, Th
+    // multiples of 0.0625). This implementation is the continuous relaxation
+    // (see pressurevessel.h), whose optimum is lower: 5885.3327736 at the
+    // point below (L on its upper bound 200), so runs regularly finished
+    // "below the global optimum".
+    Vec xopt = {0.7781686412897, 0.3846491626706, 40.319618724, 200.0};
+    setKnownGlobalOptimum(5885.3327736, xopt);
+    setGlobalOptimumPrecision(1e-6);
 }
 
+// The penalized objective (see evaluateParts()).
 double PressureVessel::evaluate_core(const Vec& x) {
+    double v = 0.0;
+    return evaluateParts(x, v);
+}
+
+// Largest (normalized) violation of the original constraints at x, i.e. the
+// largest term of the penalty; 0 = feasible. Counts no evaluation.
+double PressureVessel::constraintViolation(const Vec& x) {
+    double v = 0.0;
+    evaluateParts(x, v);
+    return v;
+}
+
+double PressureVessel::evaluateParts(const Vec& x, double& maxViol) const {
+    maxViol = 0.0;
     const double Ts = clampd(x[0], 0.0, 99.0);
     const double Th = clampd(x[1], 0.0, 99.0);
     const double R  = clampd(x[2], 10.0, 200.0);
@@ -48,10 +77,11 @@ double PressureVessel::evaluate_core(const Vec& x) {
     const double g4 = L - 240.0;
 
     double penalty = 0.0;
-    penalty += std::pow(pos(g1), 2.0);
-    penalty += std::pow(pos(g2), 2.0);
-    penalty += std::pow(pos(g3) / 1.0e6, 2.0); // g3 has huge magnitude; normalize
-    penalty += std::pow(pos(g4), 2.0);
+    auto addV = [&](double v) { penalty += v * v; if (v > maxViol) maxViol = v; };
+    addV(pos(g1));
+    addV(pos(g2));
+    addV(pos(g3) / 1.0e6); // g3 has huge magnitude; normalize
+    addV(pos(g4));
 
     double f = cost + w_pen_ * penalty;
     if (!std::isfinite(f)) f = 1e12;

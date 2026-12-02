@@ -3,6 +3,7 @@
 
 #include <numeric>
 #include <limits>
+#include <cmath>
 #include <cctype>
 
 // Port of the official VkD-CMA (Akimoto & Hansen 2016) -- see vkdcmaes.h.
@@ -235,6 +236,22 @@ void VkDCMAES::one_iteration() {
     std::iota(order.begin(), order.end(), 0);
     std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return F_[a] < F_[b]; });
 
+    // BUGFIX (numerical safeguard, found by the integrity audit): the run
+    // continues until the budget is spent, also after the search has
+    // converged so far that the objective underflows to exactly 0 for every
+    // sample (sphere, sigma ~ 1e-167). With all values tied, the update
+    // repeatedly learned the same direction, the rank-k model lost all
+    // precision (s_j ~ -3e16), the diagonal update took the square root of a
+    // negative number, d became NaN, and clipToBounds() put every later
+    // sample at the CENTRE of the box. The state before the update is kept,
+    // and it is restored when the update produces an invalid model; a valid
+    // update is never changed.
+    const Vec mean0 = mean_, d0 = d_, s0 = s_, pc0 = pc_, dx0 = dx_, ld0 = l_d_, lc0 = l_c_;
+    const std::vector<Vec> v0 = v_;
+    const double sigma0 = sigma_, ps0 = ps_, ls0 = l_s_, c10 = c1_, cmu0 = cmu_, cc0 = cc_;
+    const int k0 = k_, ka0 = ka_, ki0 = ki_;
+    const bool inj0 = injection_;
+
     // ---- mean [ref: d_x = w . s_z; mean += sigma d_x] ----
     dx_.assign(n_, 0.0);
     for (int i = 0; i < mu_; ++i)
@@ -405,6 +422,21 @@ void VkDCMAES::one_iteration() {
     {
         const double e = std::exp(logDet() / n / 2.0);
         for (int c = 0; c < n_; ++c) { d_[c] /= e; pc_[c] /= e; }
+    }
+
+    {
+        bool ok = std::isfinite(sigma_) && sigma_ > 0.0;
+        for (int c = 0; ok && c < n_; ++c)
+            ok = std::isfinite(mean_[c]) && std::isfinite(pc_[c]) && std::isfinite(d_[c]) && d_[c] > 0.0;
+        for (int j = 0; ok && j < ka_; ++j) {
+            ok = std::isfinite(s_[j]) && s_[j] > -1.0;
+            for (int c = 0; ok && c < n_; ++c) ok = std::isfinite(v_[j][c]);
+        }
+        if (!ok) {
+            mean_ = mean0; d_ = d0; s_ = s0; pc_ = pc0; dx_ = dx0; l_d_ = ld0; l_c_ = lc0; v_ = v0;
+            sigma_ = sigma0; ps_ = ps0; l_s_ = ls0; c1_ = c10; cmu_ = cmu0; cc_ = cc0;
+            k_ = k0; ka_ = ka0; ki_ = ki0; injection_ = inj0;
+        }
     }
 
     // ---- optional in-run local search (framework feature) ----

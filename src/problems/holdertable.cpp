@@ -15,6 +15,7 @@ HolderTable::HolderTable()
     setCategory("continuous benchmark test function");
 
     setKnownGlobalOptimum(-19.2085);
+    setGlobalOptimumPrecision(5e-5); // f* published as -19.2085: known to +-5e-5
 }
 
 void HolderTable::init(int /*dim*/)
@@ -26,6 +27,7 @@ void HolderTable::init(int /*dim*/)
 
     Vec xopt = {8.05502, 9.66459};
     setKnownGlobalOptimum(-19.2085, xopt);
+    setGlobalOptimumPrecision(5e-5); // f* published as -19.2085: known to +-5e-5
 }
 
 double HolderTable::evaluate_core(const Vec& x)

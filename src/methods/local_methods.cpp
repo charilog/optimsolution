@@ -1,6 +1,7 @@
 #include "local_methods.h"
 #include "localsearch.h"
 #include "init.h"
+#include "capped_problem.h"
 
 #include <algorithm>
 #include <cctype>
@@ -19,7 +20,13 @@ class TrajectoryProblem : public Problem {
 public:
     struct Point { long long evals; double f; Vec x; };
 
-    explicit TrajectoryProblem(Problem* inner) : inner_(inner) {}
+    explicit TrajectoryProblem(Problem* inner) : inner_(inner), start_(inner->calls()) {}
+
+    // Evaluations of the wrapped problem since this proxy was created --
+    // including those of finite-difference gradients, which are spent (and
+    // counted) inside the wrapped problem. The local search caps its work on
+    // this counter, so the cap really is the remaining budget.
+    long long calls() const override { return inner_->calls() - start_; }
 
     int dimension() const override { return inner_->dimension(); }
     const Vec& lb() const override { return inner_->lb(); }
@@ -39,6 +46,7 @@ public:
 
 private:
     Problem* inner_;
+    long long start_{0};
     double best_f_{ std::numeric_limits<double>::infinity() };
     std::vector<Point> trace_;
 };
@@ -53,7 +61,7 @@ std::string lower(std::string s)
 
 const std::vector<std::string>& LocalMethod::names()
 {
-    static const std::vector<std::string> n = { "gd", "lbfgs", "bfgs", "nm", "cg", "ncg", "adam" };
+    static const std::vector<std::string> n = { "gd", "lbfgs", "bfgs", "nm", "cg", "ncg", "adam", "mtsls1", "sw", "lbfgsb" };
     return n;
 }
 
@@ -75,6 +83,9 @@ std::string LocalMethod::methodFullName() const
     if (name_ == "cg")    return "Nonlinear Conjugate Gradient (Local Method)";
     if (name_ == "ncg")   return "Truncated Newton / Newton-CG (Local Method)";
     if (name_ == "adam")  return "Adam (Local Method)";
+    if (name_ == "mtsls1") return "MTS-LS1, Tseng & Chen 2008 (Local Method)";
+    if (name_ == "sw")     return "Solis-Wets, Solis & Wets 1981 (Local Method)";
+    if (name_ == "lbfgsb") return "L-BFGS-B 3.0, derivative-free via finite differences (Local Method)";
     return name_;
 }
 
@@ -92,11 +103,7 @@ void LocalMethod::configure(const MethodConfig& mc)
 void LocalMethod::writeProgressLine(int iter, long long evals, double f, const Vec& x) const
 {
     // Same format as Optimizer::printBest(); parsed into the convergence CSV.
-    std::ostream& os = out();
-    os << "[";
-    if (run_index_ >= 0) os << "Run " << (run_index_ + 1) << " | ";
-    os << "iter " << iter << " | evals " << evals
-       << "] best_f = " << std::setprecision(12) << std::fixed << f << "\n";
+    emitProgressLine(iter, evals, f);
     if (landscape_os_ && x.size() == 2) {
         (*landscape_os_) << run_index_ << "," << iter << "," << evals << ","
                          << std::setprecision(15) << f << "," << x[0] << "," << x[1] << "\n";
@@ -130,7 +137,14 @@ void LocalMethod::init()
             if (std::isfinite(L[d]) && std::isfinite(U[d])) x0[d] = 0.5 * (L[d] + U[d]);
     }
 
-    TrajectoryProblem proxy(prob_);
+    // BUGFIX (budget): the local searches check their cap once per
+    // iteration, but an iteration can need several evaluations (line search,
+    // Nelder-Mead shrink) plus 2*D for a finite-difference gradient, so they
+    // ended up to ~2*D evaluations over max_evals (gd on rosenbrock D=10:
+    // 3010 of 3000; found by the --audit mode). CappedProblem enforces the
+    // budget on every single evaluation (include/capped_problem.h).
+    CappedProblem capped(prob_, start_calls + budget);
+    TrajectoryProblem proxy(&capped);
     std::pair<Vec, double> res;
     profiler_.startIter();
     {
@@ -151,6 +165,15 @@ void LocalMethod::init()
         best_f_ = res.second;
     }
     if (best_x_.empty()) best_x_ = x0;
+
+    // Hitting time of the success target, from the exact trajectory (the
+    // generic per-iteration check of Optimizer::run() would only see the end
+    // of the whole search, which happens inside this single init()).
+    if (has_success_target_) {
+        for (const auto& pt : tr) {
+            if (pt.f <= success_target_) { hit_evals_ = pt.evals; break; }
+        }
+    }
 
     // Progress lines from the recorded trajectory, thinned to <= ~2000 lines.
     const long long used = std::max<long long>(1, prob_->calls() - start_calls);

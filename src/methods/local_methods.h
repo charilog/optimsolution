@@ -1,6 +1,7 @@
 #pragma once
 // ----------------------------------------------------------------------------
-// Local methods as stand-alone optimizers: gd, lbfgs, bfgs, nm, cg, ncg, adam.
+// Local methods as stand-alone optimizers: gd, lbfgs, bfgs, nm, cg, ncg, adam,
+// mtsls1, sw (Solis-Wets), lbfgsb.
 //
 // One registered name per algorithm. The SAME name is used
 //   * as local_method / end_local_method inside the stochastic methods
@@ -9,7 +10,7 @@
 //     portfolio, complexity, ...), through the standard makeMethod()+run()
 //     path like every other method.
 // Both uses read the same settings section ([gd], [lbfgs], [bfgs], [nm],
-// [cg], [ncg], [adam]); there are no separate "*_run" variants any more.
+// [cg], [ncg], [adam], [mtsls1], [sw], [lbfgsb]); there are no separate "*_run" variants any more.
 //
 // A stand-alone run is ONE local search:
 //   * it starts from a point drawn with the [init] options (a different
@@ -37,7 +38,7 @@ class LocalMethod : public Optimizer {
 public:
     explicit LocalMethod(std::string name);
 
-    // The seven local-method names, in registration order.
+    // The ten local-method names, in registration order.
     static const std::vector<std::string>& names();
     static bool isLocalName(const std::string& name);
 
@@ -45,6 +46,11 @@ public:
     std::string methodFullName()  const override;
 
     void configure(const MethodConfig& mc) override;
+
+    // A stand-alone local method IS the local search: the end-of-run
+    // refinement option (end_local_refine) does not apply to it, so the
+    // generic refinement of Optimizer::run() stays disabled.
+    void setEndLocalFromGlobal(bool, const std::string&) override {}
 
 protected:
     void init() override;

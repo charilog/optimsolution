@@ -152,6 +152,21 @@
 #include "problems/cec2017_f28.h"
 #include "problems/cec2017_f29.h"
 #include "problems/cec2017_f30.h"
+#include "problems/cec2013lsgo_f1.h"
+#include "problems/cec2013lsgo_f2.h"
+#include "problems/cec2013lsgo_f3.h"
+#include "problems/cec2013lsgo_f4.h"
+#include "problems/cec2013lsgo_f5.h"
+#include "problems/cec2013lsgo_f6.h"
+#include "problems/cec2013lsgo_f7.h"
+#include "problems/cec2013lsgo_f8.h"
+#include "problems/cec2013lsgo_f9.h"
+#include "problems/cec2013lsgo_f10.h"
+#include "problems/cec2013lsgo_f11.h"
+#include "problems/cec2013lsgo_f12.h"
+#include "problems/cec2013lsgo_f13.h"
+#include "problems/cec2013lsgo_f14.h"
+#include "problems/cec2013lsgo_f15.h"
 #include "problems/zdt1.h"
 #include "problems/zdt2.h"
 #include "problems/zdt3.h"
@@ -169,6 +184,15 @@
 #include "methods/turbo.h"
 #include "methods/rembo.h"
 #include "methods/ccdg2.h"
+#include "methods/shadeils.h"
+#include "methods/mts.h"
+#include "methods/mos.h"
+#include "methods/mlshadespa.h"
+#include "methods/ccrdg3.h"
+#include "methods/snake.h"
+#include "methods/flood.h"
+#include "methods/cpo.h"
+#include "methods/wso.h"
 #include "methods/cso.h"
 #include "methods/lmmaes.h"
 #include "methods/vkdcmaes.h"
@@ -179,6 +203,21 @@
 #include "methods/acor.h"
 #include "methods/sa.h"
 #include "methods/woa.h"
+#ifdef OPTIMSOLUTION_ABLATION
+#include "methods/ablation/woa_ti.h"
+#include "methods/ablation/gwo_ti.h"
+#include "methods/ablation/sca_ti.h"
+#include "methods/ablation/hho_ti.h"
+#include "methods/ablation/hba_ti.h"
+#include "methods/ablation/eo_ti.h"
+#include "methods/ablation/mpa_ti.h"
+#include "methods/ablation/jaya_ti.h"
+#include "methods/ablation/tlbo_ti.h"
+#include "methods/ablation/mscso_ti.h"
+#include "methods/ablation/emscso_ti.h"
+#include "methods/ablation/mewoa_ti.h"
+#include "methods/ablation/peao_ti.h"
+#endif
 #include "methods/mewoa.h"
 #include "methods/rdex.h"
 #include "methods/rde.h"
@@ -198,6 +237,7 @@
 #include "methods/tridentde.h"
 #include "methods/mlshaderl.h"
 #include "methods/jso.h"
+#include "methods/mjso.h"
 #include "methods/ea4eig.h"
 #include "methods/ude3.h"
 #include "methods/jde.h"
@@ -224,23 +264,14 @@
 #include "methods/kh.h"
 #include "methods/hba.h"
 #include "methods/arq2.h"
-#include "methods/ujso.h"
-#include "methods/mjso.h"
 #include "methods/ude.h"
 #include "methods/atde.h"
-#include "methods/sfcde.h"
-#include "methods/awjso.h"
 #include "methods/gahs.h"
-#include "methods/bwjso.h"
-#include "methods/bjso.h"
 #include "methods/nlshadelbc.h"
-#include "methods/arq3.h"
-#include "methods/hades.h"
 #include "methods/lracmaes.h"
 #include "methods/lmcmaes.h"
 #include "methods/sparq.h"
 #include "methods/lsrtde.h"
-#include "methods/ide.h"
 #include "methods/imspsodni.h"
 #include "methods/spso2011.h"
 #include "methods/hclpso.h"
@@ -412,6 +443,22 @@ std::unique_ptr<Problem> makeProblem(const std::string& raw) {
 	if (name == "cec2017f28") return std::make_unique<optimsolution::CEC2017F28>();
 	if (name == "cec2017f29") return std::make_unique<optimsolution::CEC2017F29>();
 	if (name == "cec2017f30") return std::make_unique<optimsolution::CEC2017F30>();
+	// CEC 2013 LSGO (D = 1000)
+	if (name == "cec2013lsgof1") return std::make_unique<optimsolution::CEC2013LSGOF1>();
+	if (name == "cec2013lsgof2") return std::make_unique<optimsolution::CEC2013LSGOF2>();
+	if (name == "cec2013lsgof3") return std::make_unique<optimsolution::CEC2013LSGOF3>();
+	if (name == "cec2013lsgof4") return std::make_unique<optimsolution::CEC2013LSGOF4>();
+	if (name == "cec2013lsgof5") return std::make_unique<optimsolution::CEC2013LSGOF5>();
+	if (name == "cec2013lsgof6") return std::make_unique<optimsolution::CEC2013LSGOF6>();
+	if (name == "cec2013lsgof7") return std::make_unique<optimsolution::CEC2013LSGOF7>();
+	if (name == "cec2013lsgof8") return std::make_unique<optimsolution::CEC2013LSGOF8>();
+	if (name == "cec2013lsgof9") return std::make_unique<optimsolution::CEC2013LSGOF9>();
+	if (name == "cec2013lsgof10") return std::make_unique<optimsolution::CEC2013LSGOF10>();
+	if (name == "cec2013lsgof11") return std::make_unique<optimsolution::CEC2013LSGOF11>();
+	if (name == "cec2013lsgof12") return std::make_unique<optimsolution::CEC2013LSGOF12>();
+	if (name == "cec2013lsgof13") return std::make_unique<optimsolution::CEC2013LSGOF13>();
+	if (name == "cec2013lsgof14") return std::make_unique<optimsolution::CEC2013LSGOF14>();
+	if (name == "cec2013lsgof15") return std::make_unique<optimsolution::CEC2013LSGOF15>();
 	if (name == "zdt1") return std::make_unique<optimsolution::ZDT1>();
 	if (name == "zdt2") return std::make_unique<optimsolution::ZDT2>();
 	if (name == "zdt3") return std::make_unique<optimsolution::ZDT3>();
@@ -435,6 +482,15 @@ std::unique_ptr<Optimizer> makeMethod(const std::string& raw) {
 	if (name == "turbo") return std::unique_ptr<Optimizer>(new TuRBO());
 	if (name == "rembo") return std::unique_ptr<Optimizer>(new REMBO());
 	if (name == "ccdg2") return std::unique_ptr<Optimizer>(new CCDG2());
+	if (name == "shadeils") return std::unique_ptr<Optimizer>(new SHADEILS());
+	if (name == "mts") return std::unique_ptr<Optimizer>(new MTS());
+	if (name == "mos") return std::unique_ptr<Optimizer>(new MOS());
+	if (name == "mlshadespa") return std::unique_ptr<Optimizer>(new MLSHADESPA());
+	if (name == "ccrdg3") return std::unique_ptr<Optimizer>(new CCRDG3());
+	if (name == "snake") return std::unique_ptr<Optimizer>(new SnakeOptimizer());
+	if (name == "flood") return std::unique_ptr<Optimizer>(new FloodAlgorithm());
+	if (name == "cpo") return std::unique_ptr<Optimizer>(new CPO());
+	if (name == "wso") return std::unique_ptr<Optimizer>(new WSO());
 	if (name == "cso") return std::unique_ptr<Optimizer>(new CSO());
 	if (name == "lmmaes") return std::unique_ptr<Optimizer>(new LMMAES());
 	if (name == "vkdcmaes") return std::unique_ptr<Optimizer>(new VkDCMAES());
@@ -444,6 +500,22 @@ std::unique_ptr<Optimizer> makeMethod(const std::string& raw) {
 	if (name == "aco")  return std::make_unique<ACO>();	
 	if (name == "acor")  return std::make_unique<ACOR>();
 	if (name == "sa")    return std::make_unique<SA>();
+	// Ablation variants of the integrity audit (--audit --with-variants); not in listMethodNames().
+#ifdef OPTIMSOLUTION_ABLATION
+	if (name == "woa_ti") return std::make_unique<WOA_TI>();
+	if (name == "gwo_ti") return std::make_unique<GWO_TI>();
+	if (name == "sca_ti") return std::make_unique<SCA_TI>();
+	if (name == "hho_ti") return std::make_unique<HHO_TI>();
+	if (name == "hba_ti") return std::make_unique<HBA_TI>();
+	if (name == "eo_ti") return std::make_unique<EO_TI>();
+	if (name == "mpa_ti") return std::make_unique<MPA_TI>();
+	if (name == "jaya_ti") return std::make_unique<JAYA_TI>();
+	if (name == "tlbo_ti") return std::make_unique<TLBO_TI>();
+	if (name == "mscso_ti") return std::make_unique<MSCSO_TI>();
+	if (name == "emscso_ti") return std::make_unique<EMSCSO_TI>();
+	if (name == "mewoa_ti") return std::make_unique<MEWOA_TI>();
+	if (name == "peao_ti") return std::make_unique<PEAO_TI>();
+#endif
 	if (name == "woa") 	 return std::make_unique<WOA>();
 	if (name == "mewoa") return std::make_unique<MEWOA>();
 	if (name == "rdex")  return std::make_unique<RDEx>();
@@ -464,6 +536,7 @@ std::unique_ptr<Optimizer> makeMethod(const std::string& raw) {
 	if (name == "tridentde") return std::make_unique<optimsolution::TRIDENTDE>();
 	if (name == "mlshaderl") return std::make_unique<optimsolution::mLSHADE_RL>();
 	if (name == "jso") return std::make_unique<optimsolution::JSO>();
+	if (name == "mjso") return std::make_unique<optimsolution::MJSO>();
 	if (name == "ea4eig") return std::make_unique<optimsolution::EA4Eig>();
 	if (name == "ude3") return std::make_unique<optimsolution::UDE3>();	
 	if (name == "jde") return std::make_unique<optimsolution::jDE>();
@@ -490,23 +563,14 @@ std::unique_ptr<Optimizer> makeMethod(const std::string& raw) {
 	if (name == "kh") return std::make_unique<optimsolution::KH>();
 	if (name == "hba") return std::make_unique<optimsolution::HBA>();		
 	if (name == "arq2") return std::make_unique<optimsolution::ARQ2>();
-	if (name == "ujso") return std::make_unique<optimsolution::UJSO>();	
-	if (name == "mjso") return std::make_unique<optimsolution::MJSO>();
 	if (name == "ude") return std::make_unique<optimsolution::UDE>();
 	if (name == "atde") return std::make_unique<optimsolution::ATDE>();
-	if (name == "sfcde") return std::make_unique<optimsolution::SFCDE>();	
-	if (name == "awjso") return std::make_unique<optimsolution::AWJSO>();	
 	if (name == "gahs") return std::make_unique<optimsolution::GAHS>();
-	if (name == "bwjso") return std::make_unique<optimsolution::BWJSO>();
-	if (name == "bjso") return std::make_unique<optimsolution::BJSO>();	
 	if (name == "nlshadelbc") return std::make_unique<optimsolution::NLSHADELBC>();	
-	if (name == "arq3") return std::make_unique<optimsolution::ARQ3>();	
-	if (name == "hades") return std::make_unique<optimsolution::HADES>();	
 	if (name == "lracmaes") return std::make_unique<optimsolution::LRACMAES>();
 	if (name == "lmcmaes") return std::make_unique<optimsolution::LMCMAES>();
 	if (name == "sparq") return std::make_unique<optimsolution::SPARQ>();	
 	if (name == "lsrtde") return std::make_unique<optimsolution::LSRTDE>();
-	if (name == "ide") return std::make_unique<optimsolution::IDE>();
 	if (name == "imspsodni") return std::make_unique<optimsolution::IMSPSODNI>();
 	if (name == "spso2011") return std::make_unique<optimsolution::SPSO2011>();
 	if (name == "hclpso") return std::make_unique<optimsolution::HCLPSO>();
@@ -528,7 +592,7 @@ std::vector<std::string> listProblemNames() {
     // NOTE: keep this list in sync with makeProblem().
     // Returned identifiers are short names accepted by the CLI/GUI.
     return {
-        "datacentercooling","smartportenergy","weatherirrigation","cec2022composition7","cec2022composition6","cec2022composition2","cec2022composition1","cec2022hybrid6","cec2022hybrid10","cec2022hybrid2","cec2022levy", "cec2022noncontinuousrastrigin","cec2022schafferf7","cec2022rosenbrock","cec2022zakharov","cec2017f1","cec2017f3","cec2017f4","cec2017f5","cec2017f6","cec2017f7","cec2017f8","cec2017f9","cec2017f10","cec2017f11","cec2017f12","cec2017f13","cec2017f14","cec2017f15","cec2017f16","cec2017f17","cec2017f18","cec2017f19","cec2017f20","cec2017f21","cec2017f22","cec2017f23","cec2017f24","cec2017f25","cec2017f26","cec2017f27","cec2017f28","cec2017f29","cec2017f30","zdt1","zdt2","zdt3","zdt4","rastrigin","rosenbrock","potential","ackley","sphere","griewank","levy",
+        "datacentercooling","smartportenergy","weatherirrigation","cec2022composition7","cec2022composition6","cec2022composition2","cec2022composition1","cec2022hybrid6","cec2022hybrid10","cec2022hybrid2","cec2022levy", "cec2022noncontinuousrastrigin","cec2022schafferf7","cec2022rosenbrock","cec2022zakharov","cec2017f1","cec2017f3","cec2017f4","cec2017f5","cec2017f6","cec2017f7","cec2017f8","cec2017f9","cec2017f10","cec2017f11","cec2017f12","cec2017f13","cec2017f14","cec2017f15","cec2017f16","cec2017f17","cec2017f18","cec2017f19","cec2017f20","cec2017f21","cec2017f22","cec2017f23","cec2017f24","cec2017f25","cec2017f26","cec2017f27","cec2017f28","cec2017f29","cec2017f30","cec2013lsgof1","cec2013lsgof2","cec2013lsgof3","cec2013lsgof4","cec2013lsgof5","cec2013lsgof6","cec2013lsgof7","cec2013lsgof8","cec2013lsgof9","cec2013lsgof10","cec2013lsgof11","cec2013lsgof12","cec2013lsgof13","cec2013lsgof14","cec2013lsgof15","zdt1","zdt2","zdt3","zdt4","rastrigin","rosenbrock","potential","ackley","sphere","griewank","levy",
         "booth","beale","matyas","mccormick","colville","dixonprice","trid","powell","alpine1","salomon","whitley","perm",
         "cassini1","sagas","gtoc1","rosetta","stirredtankreactor",
         "weldedbeam","speedreducer","pressurevessel","springdesign","cantileverbeam","threebartruss","geartrain",
@@ -547,13 +611,21 @@ std::vector<std::string> listProblemNames() {
         "gkls250","gkls350","gkls2100","interceptorguidance"};
 }
 
+std::vector<std::string> listAblationVariantNames() {
+#ifdef OPTIMSOLUTION_ABLATION
+    return { "woa_ti", "gwo_ti", "sca_ti", "hho_ti", "hba_ti", "eo_ti", "mpa_ti", "jaya_ti", "tlbo_ti", "mscso_ti", "emscso_ti", "mewoa_ti", "peao_ti" };
+#else
+    return {};
+#endif
+}
+
 std::vector<std::string> listMethodNames() {
     // NOTE: keep this list in sync with makeMethod().
     return {
-        "sparq","lsrtde","ide","imspsodni","spso2011","hclpso","olpso","glpso","apso","dmspso","mscso","emscso","turbo","rembo","ccdg2","cso","lmmaes","vkdcmaes","rmes","mmes","lmcmaes","lracmaes","hades","arq3","nlshadelbc","bjso","bwjso","gahs","awjso","sfcde","ude","atde", "mjso","ujso","arq","arq2","de","pso","ga","gd","aco","acor","sa","woa","mewoa","abc","gwo","rdex","rde","peao",
+        "sparq","lsrtde","imspsodni","spso2011","hclpso","olpso","glpso","apso","dmspso","mscso","emscso","turbo","rembo","ccdg2","shadeils","mts","mos","mlshadespa","ccrdg3","snake","flood","cpo","wso","cso","lmmaes","vkdcmaes","rmes","mmes","lmcmaes","lracmaes","nlshadelbc","gahs","ude","atde", "arq","arq2","de","pso","ga","gd","aco","acor","sa","woa","mewoa","abc","gwo","rdex","rde","peao",
         "egco","gao","ppso","pde","pga","psioa","sioa","sao","psao","bho","tridentde",
-        "mlshaderl","jso","ea4eig","ude3","jde","sade","cmaes","clpso","tlbo","jaya","sca","fa","ba","hs","cs","so","gsa","alo","hho","mfo","mvo","sma","mpa","eo","wca","kh","hba", "nm","lbfgs","bfgs",
-        "cg","ncg","adam"
+        "mlshaderl","jso","mjso","ea4eig","ude3","jde","sade","cmaes","clpso","tlbo","jaya","sca","fa","ba","hs","cs","so","gsa","alo","hho","mfo","mvo","sma","mpa","eo","wca","kh","hba", "nm","lbfgs","bfgs",
+        "cg","ncg","adam","mtsls1","sw","lbfgsb"
     };
 }
 

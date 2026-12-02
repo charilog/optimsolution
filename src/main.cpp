@@ -31,6 +31,7 @@
 #include "options.h"
 #include "fixed_dims.h"
 #include "init.h"
+#include "success.h"
 
 
 static std::filesystem::path findOptimsolutionCfg(const char* argv0)
@@ -74,6 +75,8 @@ namespace optimsolution {
     int runNNLandscapeCli(int argc, char** argv);   // defined in src/mode_nnlandscape.cpp
     int runPortfolioCli(int argc, char** argv);     // defined in src/mode_portfolio.cpp (Mode 8)
     int runComplexityCli(int argc, char** argv, const std::string& cfgFile); // src/mode_complexity.cpp (CEC 2017 T0/T1/T2)
+    int runAuditCli(int argc, char** argv, const std::string& cfgFile);      // src/mode_audit.cpp (benchmark integrity audit)
+    int runNoveltyCli(int argc, char** argv, const std::string& cfgFile);    // src/mode_novelty.cpp (behavioural novelty / equivalence)
 }
 
 // ---------- helpers ----------
@@ -85,6 +88,25 @@ static inline double stdev(const std::vector<double>& v){
     double m=mean(v), a=0.0;
     for(double x:v){double d=x-m;a+=d*d;}
     return std::sqrt(a/(v.size()-1));
+}
+// Problem::init() with a clear message instead of a crash: problems that only
+// support some dimensions (CEC 2017: 10/30/50, CEC 2022: 2/10/20) throw
+// std::invalid_argument, which used to terminate the program ("terminate
+// called after throwing ...").
+static bool initProblemOrReport(optimsolution::Problem& p, int dim, const std::string& name){
+    try {
+        p.init(dim);
+        return true;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "Problem '%s' cannot be used with dimension %d: %s\n",
+                     name.c_str(), dim, e.what());
+        return false;
+    }
+}
+
+// Number for the CSV outputs: 15 significant digits, no stream state involved.
+static std::string numStr(double v){
+    std::ostringstream s; s << std::setprecision(15) << v; return s.str();
 }
 static void usage(const char* argv0){
     std::cout << "Usage:\n  " << argv0 << " <method> <problem> [dimension]\n"
@@ -100,7 +122,15 @@ static void usage(const char* argv0){
               << "                  across evaluation-budget segments, warm-starting each segment near the current\n"
               << "                  incumbent; run with --portfolio -h for the full option list)\n"
               << "  " << argv0 << " --complexity --methods m1,m2,m3 [--dims 10,30,50] [--problem cec2017f18] [--evals 200000] [--runs 5] [--out complexity.csv]\n"
-              << "                 (algorithm complexity T0/T1/T2/C with the CEC 2017 procedure)\n";
+              << "                 (algorithm complexity T0/T1/T2/C with the CEC 2017 procedure)\n"
+              << "  " << argv0 << " --audit --methods m1,m2,m3 | --all-methods [--checks all|center,sbias,budget,bounds,repro,consistency,behaviour]\n"
+              << "                 [--runs 10] [--dim 10] [--evals-per-dim 1000] [--out-prefix audit]   (see --audit --help)\n"
+              << "                 (benchmark integrity audit: centre bias, structural bias, budget accounting,\n"
+              << "                  out-of-box evaluations, reproducibility, reported-result consistency, behaviour)\n"
+              << "  " << argv0 << " --novelty --methods m1,m2,m3 [--references rs,de,pso,ga,cmaes,sa] [--problems ...]\n"
+              << "                 [--runs 30] [--population N] [--separation-margin 0.2] [--out-prefix novelty]   (see --novelty --help)\n"
+              << "                 (behavioural novelty / equivalence: is each method distinguishable from the reference\n"
+              << "                  methods, k-NN two-sample test with an equivalence margin, and does it perform the same)\n";
 }
 
 // ---------------------------------------------------------------------
@@ -328,17 +358,34 @@ static bool mergeBatchSummaries(const std::filesystem::path& outDir, std::string
     int  remappedFiles = 0;
     int  droppedRows = 0;
 
+    // BUGFIX (lost columns): the canonical header used to be the FIRST
+    // file's header only, so columns that exist only in other files were
+    // silently dropped -- e.g. when an older summary (written before the
+    // f_star / success / *_time columns existed) sorted first, those
+    // columns disappeared from batch_master.csv for every file. The
+    // canonical header is now the first file's columns followed by every
+    // other column seen in any file, in order of first appearance.
+    auto stripCr = [](std::string& s){ if (!s.empty() && s.back() == '\r') s.pop_back(); };
+    for (auto& f : files) {
+        std::ifstream hin(f);
+        std::string headerLine;
+        if (!hin || !std::getline(hin, headerLine)) continue;
+        stripCr(headerLine);
+        for (const auto& col : splitCsvLine(headerLine))
+            if (std::find(canonicalHeader.begin(), canonicalHeader.end(), col) == canonicalHeader.end())
+                canonicalHeader.push_back(col);
+    }
+    for (size_t i = 0; i < canonicalHeader.size(); ++i)
+        master << (i ? "," : "") << canonicalHeader[i];
+    master << "\n";
+
     for (auto& f : files) {
         std::ifstream in(f);
         if (!in) continue;
         std::string headerLine, dataLine;
         if (!std::getline(in, headerLine)) continue;
+        stripCr(headerLine);
         std::vector<std::string> header = splitCsvLine(headerLine);
-
-        if (canonicalHeader.empty()) {
-            canonicalHeader = header;
-            master << headerLine << "\n";
-        }
 
         const bool sameOrder = (header == canonicalHeader);
         // Build a "canonical column index -> this file's column index" map
@@ -355,6 +402,7 @@ static bool mergeBatchSummaries(const std::filesystem::path& outDir, std::string
         }
 
         while (std::getline(in, dataLine)) {
+            stripCr(dataLine);
             if (dataLine.empty()) continue;
             if (sameOrder) {
                 master << dataLine << "\n";
@@ -762,7 +810,7 @@ static int runMultiObjectiveCli(int argc, char** argv) {
 
     int dim = (argc >= 5) ? std::atoi(argv[4]) : prob->dimension();
     if (dim <= 0) dim = 2;
-    prob->init(dim);
+    if (!initProblemOrReport(*prob, dim, problem)) return 1;
 
     if (prob->numObjectives() < 2) {
         std::fprintf(stderr,
@@ -780,7 +828,10 @@ static int runMultiObjectiveCli(int argc, char** argv) {
     moo->setProblem(prob.get());
     moo->setPopulationSize(population);
     moo->setGenerations(generations);
-    moo->setSeed(std::random_device{}());
+    // BUGFIX: the seed used to come from std::random_device, so a
+    // multi-objective run could never be reproduced; it now uses
+    // [global] seed_base like every other mode.
+    moo->setSeed(cfg.g.seed_base);
 
     // Method-specific extra parameters, all optional (defaults live in each
     // method's own class comment); harmless to set even for the methods
@@ -910,7 +961,7 @@ static int runFeaturesCli(int argc, char** argv){
         }
     }
 
-    prob->init(dim);
+    if (!initProblemOrReport(*prob, dim, problem)) return 1;
     prob->setMaxEvaluations(std::numeric_limits<long long>::max());
 
     // -------- Effective dimension.
@@ -960,6 +1011,14 @@ static int runFeaturesCli(int argc, char** argv){
 
     optimsolution::Initializer initializer;
     initializer.configure(cfg.init);
+    {
+        // ELA features assume a space-filling sample of the whole box; a
+        // concentrated [init] distribution biases them.
+        const std::string ty = toLower(cfg.init.type);
+        if (ty != "uniform" && ty != "lhs" && ty != "halton")
+            std::fprintf(stderr, "[features] note: [init] type = %s is not a space-filling design; "
+                         "ELA features are normally computed on uniform or LHS samples.\n", ty.c_str());
+    }
 
     std::mt19937_64 rng(cfg.g.seed_base);
     std::vector<Vec> X = initializer.samplePopulation(*prob, rng, (int)n_samples);
@@ -1167,7 +1226,10 @@ static int runRankCli(int argc, char** argv) {
             sumRank[m] += avgR[t];
             countGroups[m] += 1;
             if (rowIsBest[i]) countWins[m] += 1;
-            if (cSuccessRate >= 0) {
+            // An empty success_rate means "not defined" (no known f*): it is
+            // left out of the mean instead of being averaged in as 0.
+            if (cSuccessRate >= 0 && (size_t)cSuccessRate < csv.rows[i].size() &&
+                !csv.rows[i][cSuccessRate].empty()) {
                 sumSuccessRate[m] += parseDoubleSafe(csv.rows[i][cSuccessRate]); countSuccessRate[m] += 1;
             }
         }
@@ -1192,8 +1254,10 @@ static int runRankCli(int argc, char** argv) {
             double avgRank = sumRank[m] / std::max(1, countGroups[m]);
             out << m << "," << countGroups[m] << "," << std::setprecision(6) << avgRank << "," << countWins[m];
             if (cSuccessRate >= 0) {
-                double msr = countSuccessRate[m] > 0 ? sumSuccessRate[m] / countSuccessRate[m] : 0.0;
-                out << "," << std::setprecision(6) << msr;
+                if (countSuccessRate[m] > 0)
+                    out << "," << std::setprecision(6) << (sumSuccessRate[m] / countSuccessRate[m]);
+                else
+                    out << ",";
             }
             out << "\n";
         }
@@ -1319,6 +1383,19 @@ int main(int argc, char** argv){
         // Implementation lives in src/mode_complexity.cpp.
         return optimsolution::runComplexityCli(argc, argv, findOptimsolutionCfg(argv[0]).string());
     }
+    if (argc >= 2 && std::string(argv[1]) == "--audit") {
+        // Benchmark integrity audit (centre/structural bias, budget, bounds,
+        // reproducibility, result consistency, behaviour fingerprint).
+        // Implementation lives in src/mode_audit.cpp.
+        return optimsolution::runAuditCli(argc, argv, findOptimsolutionCfg(argv[0]).string());
+    }
+    if (argc >= 2 && std::string(argv[1]) == "--novelty") {
+        // Behavioural novelty / equivalence of methods against reference
+        // methods (k-NN two-sample test on behavioural fingerprints, TOST
+        // equivalence margin, Brunner-Munzel performance comparison).
+        // Implementation lives in src/mode_novelty.cpp.
+        return optimsolution::runNoveltyCli(argc, argv, findOptimsolutionCfg(argv[0]).string());
+    }
     if (argc >= 2 && std::string(argv[1]) == "--portfolio") {
         // Mode 8: mid-run dynamic algorithm switching / portfolio relay.
         // Implementation lives in src/mode_portfolio.cpp (see there for details).
@@ -1366,10 +1443,21 @@ int main(int argc, char** argv){
     }
     // ------------------------------------
 
-    prob->init(dim);
+    if (!initProblemOrReport(*prob, dim, problem)) return 1;
 
     auto cfg = Config::load(cfg_file, method);
     applyBatchEnvOverrides(cfg.g);
+    // A child of --batch must produce its *_summary.csv: with [sensitivity]
+    // enabled = 1 left in the settings file it used to run a parameter sweep
+    // instead, and the combination silently had no results in
+    // batch_master.csv.
+    if (cfg.sens.enabled) {
+        const char* pfx = std::getenv("OPTIMSOLUTION_BATCH_PREFIX");
+        if (pfx && *pfx) {
+            std::fprintf(stderr, "[batch] note: [sensitivity] enabled = 1 is ignored inside --batch.\n");
+            cfg.sens.enabled = false;
+        }
+    }
     if (cfg.sens.enabled) {
         return run_sensitivity(method, problem, dim, cfg);
     }
@@ -1403,7 +1491,8 @@ int main(int argc, char** argv){
             << "method,problem,dim,population,init,runs,max_evals,max_iters,stop_rule,eps,sim,sumRate,"
             << "success_criterion,min_f,mean_f,sd_f,mean_evals,sd_evals,mean_grad,sd_grad,"
             << "success_count,success_rate,iter_mean_ms_mean,iter_mean_ms_sd,iter_p95_ms_mean,iter_p95_ms_sd,"
-            << "mem_peak_mb_mean,mem_peak_mb_sd,inrun_local,final_local\n";
+            << "mem_peak_mb_mean,mem_peak_mb_sd,inrun_local,final_local,"
+            << "f_star,success_tol,min_error,mean_error,mean_hit_evals,ert,mean_time_s,eff_dim,feasible_runs\n";
     }
     // 2D-only: best-so-far (x1,x2) trajectory, used by the GUI's "Landscape" tab to
     // animate exploration -> exploitation over a contour of the objective. Only the
@@ -1483,6 +1572,10 @@ int main(int argc, char** argv){
         double iter_p95_ms  = 0.0;
         double peak_kb      = 0.0;
         bool   has_profile  = false;
+        double hit_evals    = -1.0;   // evals when the success target was first reached (-1 = never)
+        double violation    = 0.0;    // constraint violation of the best point (constrained problems)
+        double inrun_ls     = 0.0;    // in-run local searches that actually ran
+        double end_ls       = 0.0;    // end-of-run local refinements that actually ran
         std::string console;      // buffered output (parallel mode only)
     };
     std::vector<RunSlot> slots((size_t)RUNS);
@@ -1492,6 +1585,16 @@ int main(int argc, char** argv){
     // live here unconditionally, which produced an "unused variable" warning
     // on any build without OpenMP (the only place it's read/written is
     // inside that #ifdef).
+
+    // Success criterion (known f* + success_tol), shared by every run; see
+    // include/success.h.
+    const SuccessCriterion succ = makeSuccessCriterion(*prob, cfg.g.success_tol);
+
+    // Effective end-of-run refinement for this method ([global] default,
+    // overridden by the method's own section); see include/config.h.
+    bool        eff_end_refine = false;
+    std::string eff_end_method;
+    effectiveEndLocal(cfg, eff_end_refine, eff_end_method);
 
     auto executeOneRun = [&](int r, std::ostream* sink, RunSlot& out) -> int {
         auto p = makeProblem(problem);
@@ -1523,9 +1626,10 @@ int main(int argc, char** argv){
             // Calling them in the opposite order (as before) made configure()'s
             // per-method value get silently clobbered by the global default
             // right afterwards, so end_local_refine=1 in [de]/[peao] never took effect.
-            opt->setEndLocalFromGlobal(cfg.g.end_local_refine, toLower(cfg.g.end_local_method));
+            opt->setEndLocalFromGlobal(eff_end_refine, eff_end_method);
             opt->configure(cfg.methodKV);
             opt->setRunIndex(r);
+            opt->setSuccessTarget(succ.defined, succ.target);
             if (sink) opt->setOutputStream(sink);
             // Only the first run's trajectory is logged (a single illustrative
             // animation, not a per-run comparison); safe under parallel_runs too
@@ -1536,7 +1640,7 @@ int main(int argc, char** argv){
             // Read initialPopulation() (snapshotted right after init(), see
             // Optimizer::run()) rather than population(): for methods that
             // resolve a literature-recommended, dimension-dependent default
-            // inside init() (jSO, mLSHADE-RL, NL-SHADE-LBC, LM-CMA-ES, SFCDE,
+            // inside init() (jSO, mLSHADE-RL, NL-SHADE-LBC, LM-CMA-ES,
             // ...), population() immediately after configure() still holds
             // the global/default value, since it hasn't been overridden yet.
             if (r == 0) effective_pop = opt->initialPopulation();
@@ -1544,6 +1648,10 @@ int main(int argc, char** argv){
             out.fbest   = rr.fbest;
             out.xbest   = rr.xbest;
             out.seconds = rr.seconds;
+            out.hit_evals = (double)rr.hitEvals;
+            out.violation = (p->hasConstraints() && !rr.xbest.empty()) ? p->constraintViolation(rr.xbest) : 0.0;
+            out.inrun_ls  = (double)rr.inrunLocalSearches;
+            out.end_ls    = (double)rr.endLocalSearches;
 
             const auto& prof = opt->profiler();
             out.iter_mean_ms = prof.meanIterMS();
@@ -1605,11 +1713,18 @@ int main(int argc, char** argv){
 #endif
 
     // Collect per-run statistics in run order (same as serial history).
+    std::vector<double> hit_evals;    hit_evals.reserve(RUNS);
+    std::vector<double> violations;   violations.reserve(RUNS);
+    double inrun_ls_total = 0.0, end_ls_total = 0.0;
     for (int r = 0; r < RUNS; ++r) {
         const RunSlot& sl = slots[(size_t)r];
         best_vals.push_back(sl.fbest);
         eval_counts.push_back(sl.evals);
         grad_counts.push_back(sl.grads);
+        hit_evals.push_back(sl.hit_evals);
+        violations.push_back(sl.violation);
+        inrun_ls_total += sl.inrun_ls;
+        end_ls_total   += sl.end_ls;
         total_seconds += sl.seconds;
         if (sl.has_profile) {
             iter_mean_ms.push_back(sl.iter_mean_ms);
@@ -1626,10 +1741,15 @@ int main(int argc, char** argv){
 
     // === statistics ===
     const double min_f  = best_vals.empty() ? 0.0 : *std::min_element(best_vals.begin(), best_vals.end());
-    const double tol    = std::max(1e-12, 1e-9 * std::fabs(min_f));
-    int success = 0;
-    for (double f : best_vals) if (std::fabs(f - min_f) <= tol) ++success;
-    const double success_rate = 100.0 * (double)success / (double)RUNS;
+    // Success = f - f* <= success_tol (include/success.h); n/a without f*.
+    const SuccessStats sstats = computeSuccessStats(succ, best_vals, eval_counts, hit_evals, violations);
+    // Constrained problems: runs whose best point is feasible.
+    const bool constrained = prob && prob->hasConstraints();
+    int feasible_runs = 0;
+    double max_violation = 0.0;
+    for (double v : violations) { if (v <= kFeasibilityTol) ++feasible_runs; max_violation = std::max(max_violation, v); }
+    const int    success      = sstats.count;
+    const double success_rate = sstats.ratePct;   // NaN when not defined
 
     const double mean_f = mean(best_vals);
     const double sd_f   = stdev(best_vals);
@@ -1662,15 +1782,9 @@ int main(int argc, char** argv){
         q3_f     = quant(0.75);
     }
 
-    // evals to reach target (successful runs)
-    std::vector<double> evals_success;
-    for (size_t i=0; i<best_vals.size(); ++i){
-        if (std::fabs(best_vals[i] - min_f) <= tol){
-            evals_success.push_back(eval_counts[i]);
-        }
-    }
-    double mean_eval_target = mean(evals_success);
-    double sd_eval_target   = stdev(evals_success);
+    // Error to the known optimum, f - f* (only when f* is known).
+    std::vector<double> errors;
+    if (succ.defined) for (double f : best_vals) errors.push_back(f - succ.fstar);
 
     // best / worst run index
     int best_run_idx  = -1;
@@ -1694,7 +1808,12 @@ int main(int argc, char** argv){
     // GENERAL
     rows_general.emplace_back("Method:",            method);
     rows_general.emplace_back("Method full name:",  method_full_name);
-    rows_general.emplace_back("Problem:",           problem + " (Dim=" + std::to_string(dim) + ")");
+    // The problem may adjust the requested dimension (e.g. powell rounds up
+    // to a multiple of 4, potential uses 3 coordinates per atom): report the
+    // dimension actually optimized.
+    const int eff_dim = prob ? prob->dimension() : dim;
+    rows_general.emplace_back("Problem:",           problem + " (Dim=" + std::to_string(eff_dim) +
+                                                    (eff_dim != dim ? ", requested " + std::to_string(dim) : std::string()) + ")");
 
     // PROBLEM INFO
     if (prob) {
@@ -1740,7 +1859,7 @@ int main(int argc, char** argv){
             double lo = prob->uniformLowerBound();
             double hi = prob->uniformUpperBound();
             std::ostringstream ss;
-            ss << "[" << lo << ", " << hi << "]^" << dim;
+            ss << "[" << lo << ", " << hi << "]^" << eff_dim;
             rows_problem.emplace_back("Bounds:", ss.str());
         } else {
             rows_problem.emplace_back("Bounds:", "non-uniform per dimension");
@@ -1764,25 +1883,17 @@ int main(int argc, char** argv){
         }
         rows_config.emplace_back("Stop rule:", ss.str());
     }
-    {
-        std::ostringstream ss;
-        ss << "f within " << std::setprecision(12) << tol
-           << " of best-of-runs (" << min_f << ")";
-        rows_config.emplace_back("Success criterion:", ss.str());
-    }
+    rows_config.emplace_back("Success criterion:", succ.describe());
 
     // PERFORMANCE ON f
     {
-		std::ostringstream ss;
-		ss << std::fixed << std::setprecision(12) << min_f;
-		rows_perf.emplace_back("Best f (min):", ss.str());
+		// 15 significant digits (std::fixed with 12 decimals printed every
+		// value below 5e-13 as 0.000000000000).
+		rows_perf.emplace_back("Best f (min):", numStr(min_f));
 	}
     if (multiRun) {
 		{
-			std::ostringstream ss;
-			ss << std::fixed << std::setprecision(12)
-			<< mean_f << " (+- " << sd_f << ")";
-			rows_perf.emplace_back("Best f (mean +- sd):", ss.str());
+			rows_perf.emplace_back("Best f (mean +- sd):", numStr(mean_f) + " (+- " + numStr(sd_f) + ")");
 		}
         {
             std::ostringstream ss;
@@ -1792,14 +1903,29 @@ int main(int argc, char** argv){
         }
     }
 
-    {
+    if (succ.defined && !errors.empty()) {
         std::ostringstream ss;
-        if (!evals_success.empty()){
-            ss << mean_eval_target << " (+- " << sd_eval_target << ")";
+        ss << std::scientific << std::setprecision(6)
+           << (*std::min_element(errors.begin(), errors.end()));
+        if (multiRun) ss << "  (mean " << mean(errors) << " +- " << stdev(errors) << ")";
+        rows_perf.emplace_back("Error f - f* (best):", ss.str());
+    }
+    {
+        // Evaluations at which f - f* <= tol was first reached (measured at
+        // the end of that iteration), over the successful runs, and the
+        // expected running time ERT (COCO).
+        std::ostringstream ss;
+        if (std::isfinite(sstats.meanHitEvals)){
+            ss << std::fixed << std::setprecision(1) << sstats.meanHitEvals
+               << " (+- " << sstats.sdHitEvals << ")";
         } else {
             ss << "n/a";
         }
         rows_perf.emplace_back("Evals to reach target:", ss.str());
+        std::ostringstream se;
+        if (std::isfinite(sstats.ert)) se << std::fixed << std::setprecision(1) << sstats.ert;
+        else se << "n/a";
+        rows_perf.emplace_back("ERT (expected evals):", se.str());
     }
 
     // CALLS & SUCCESS
@@ -1830,8 +1956,15 @@ int main(int argc, char** argv){
 
     {
         std::ostringstream ss;
-        ss << success_rate << "%  (" << success << "/" << RUNS << ")";
+        if (succ.defined) ss << std::fixed << std::setprecision(2) << success_rate << "%  (" << success << "/" << RUNS << ")";
+        else ss << "n/a (no known optimum f*)";
         rows_calls.emplace_back("Success rate:", ss.str());
+    }
+    if (constrained) {
+        std::ostringstream ss;
+        ss << feasible_runs << "/" << RUNS << "  (max violation " << std::scientific << std::setprecision(3)
+           << max_violation << ", tolerance " << kFeasibilityTol << ")";
+        rows_calls.emplace_back("Feasible runs:", ss.str());
     }
 
     if (best_run_idx >= 0){
@@ -1877,6 +2010,17 @@ int main(int argc, char** argv){
     }
 
     // LOCAL SEARCH (in-run & in-end)
+    //
+    // BUGFIX: this block used to print the CONFIGURED settings only, so
+    // "Local search (in-run): lbfgs (rate=5%)" was reported even for the
+    // methods that have no in-run local search at all (sparq, lsrtde,
+    // imspsodni, arq, arq2, nlshadelbc). It now also
+    // reports how many local searches really ran (mean per run).
+    const double inrun_ls_per_run = RUNS > 0 ? inrun_ls_total / RUNS : 0.0;
+    const double end_ls_per_run   = RUNS > 0 ? end_ls_total   / RUNS : 0.0;
+    auto fmtPerRun = [](double v){
+        std::ostringstream s; s << std::fixed << std::setprecision(v == std::floor(v) ? 0 : 2) << v; return s.str();
+    };
     std::string inrun_local = "none";
     {
         bool        local_refine = false;
@@ -1898,10 +2042,18 @@ int main(int argc, char** argv){
             if (local_rate > 1.0) local_rate = 1.0;
         }
 
-        if ((!local_method.empty()) && (local_rate>0.0 || local_refine)) {
+        const bool configured = (!local_method.empty()) && (local_rate>0.0 || local_refine);
+        if (configured && inrun_ls_total > 0.0) {
             int pct = (int)std::round(local_rate * 100.0);
-            std::ostringstream ss; ss << toLower(local_method) << " (rate=" << pct << "%)";
+            std::ostringstream ss; ss << toLower(local_method) << " (rate=" << pct << "%; "
+                                      << fmtPerRun(inrun_ls_per_run) << " calls/run)";
             inrun_local = ss.str();
+            rows_local.emplace_back("Local search (in-run):", ss.str());
+        } else if (configured) {
+            int pct = (int)std::round(local_rate * 100.0);
+            std::ostringstream ss; ss << "none -- " << toLower(local_method) << " (rate=" << pct
+                                      << "%) configured, but no local search ran";
+            inrun_local = "none (configured; 0 calls)";
             rows_local.emplace_back("Local search (in-run):", ss.str());
         } else {
             rows_local.emplace_back("Local search (in-run):", "none");
@@ -1910,26 +2062,13 @@ int main(int argc, char** argv){
 
     std::string final_local = "none";
     {
-        // Effective end-of-run refine = [global] default, overridden by the
-        // method's own section if it sets end_local_refine/end_local_method
-        // (mirrors the precedence applied in DE::configure()/PEAO::configure()).
-        bool        eff_refine = cfg.g.end_local_refine;
-        std::string eff_method = cfg.g.end_local_method;
-
-        const auto& kv = cfg.methodKV.kv;
-        if (auto it = kv.find("end_local_refine"); it != kv.end()) {
-            try { eff_refine = (std::stoi(it->second) != 0); } catch (...) {}
-        }
-        if (auto it = kv.find("end_local_method"); it != kv.end()) {
-            eff_method = it->second;
-        }
-        eff_method = toLower(eff_method);
-        if (eff_method.empty() || eff_method == "none" || eff_method == "off" || eff_method == "0")
-            eff_refine = false;
-
-        if (eff_refine && !eff_method.empty()){
-            final_local = eff_method;
+        if (eff_end_refine && end_ls_total > 0.0){
+            final_local = eff_end_method + " (" + fmtPerRun(end_ls_per_run) + " calls/run)";
             rows_local.emplace_back("Local search (in-end):", final_local);
+        } else if (eff_end_refine) {
+            final_local = "none (configured; 0 calls)";
+            rows_local.emplace_back("Local search (in-end):", "none -- " + eff_end_method +
+                                    " configured, but no refinement ran");
         } else {
             rows_local.emplace_back("Local search (in-end):", "none");
         }
@@ -2033,13 +2172,12 @@ int main(int argc, char** argv){
             };
 
             {
-                std::ostringstream val;
-                val << min_f;
-                print_summary_line("Best f (min):", val.str());
+                print_summary_line("Best f (min):", numStr(min_f));
             }
             {
                 std::ostringstream val;
-                val << success_rate << "% (" << success << "/" << RUNS << ")";
+                if (succ.defined) val << std::fixed << std::setprecision(2) << success_rate << "% (" << success << "/" << RUNS << ")";
+                else val << "n/a (no known optimum f*)";
                 print_summary_line("Success rate:", val.str());
             }
         }
@@ -2060,16 +2198,16 @@ int main(int argc, char** argv){
             << cfg.t.eps << ","
             << cfg.t.sim << ","
             << cfg.t.sumRate << ","
-            << "\"f within " << std::setprecision(12) << tol << " of best-of-runs (" << min_f << ")\"" << ","
-            << std::setprecision(12) << min_f << ","
+            << succ.describe() << ","
+            << std::setprecision(15) << min_f << ","
             << mean_f << ","
             << sd_f << ","
             << mean_e << ","
             << sd_e << ","
             << mean_g << ","
             << sd_g << ","
-            << success << ","
-            << success_rate << ","
+            << (succ.defined ? std::to_string(success) : std::string()) << ","
+            << (succ.defined ? numStr(success_rate) : std::string()) << ","
             << m_iter_ms << ","
             << sd_iter_ms << ","
             << m_iter95 << ","
@@ -2077,13 +2215,49 @@ int main(int argc, char** argv){
             << (m_peak_kb/1024.0) << ","
             << (sd_peak_kb/1024.0) << ","
             << inrun_local << ","
-            << final_local
+            << final_local << ","
+            << (succ.defined ? numStr(succ.fstar) : std::string()) << ","
+            << numStr(succ.defined ? succ.tol : cfg.g.success_tol) << ","   // tolerance actually used (incl. precision of f*)
+            << (!errors.empty() ? numStr(*std::min_element(errors.begin(), errors.end())) : std::string()) << ","
+            << (!errors.empty() ? numStr(mean(errors)) : std::string()) << ","
+            << (std::isfinite(sstats.meanHitEvals) ? numStr(sstats.meanHitEvals) : std::string()) << ","
+            << (std::isfinite(sstats.ert) ? numStr(sstats.ert) : std::string()) << ","
+            << numStr(RUNS > 0 ? total_seconds / RUNS : 0.0) << ","
+            << (prob ? prob->dimension() : dim) << ","
+            << (constrained ? std::to_string(feasible_runs) : std::string())
             << "\n";
         summ_csv.flush();
     }
 
     if (cfg.g.csv_enable && cfg.g.csv_convergence) {
         conv_csv.flush();
+    }
+
+    // Per-run results: the final value, error, evaluations and best point of
+    // EVERY run (the summary only has aggregates, and the best points were
+    // computed but never saved anywhere). Useful for per-problem rank-sum
+    // tests, box plots and re-evaluating the solutions.
+    if (cfg.g.csv_enable && cfg.g.csv_runs) {
+        std::ofstream runs_csv(prefix + "_runs.csv", std::ios::trunc);
+        const int D = prob ? prob->dimension() : dim;
+        runs_csv << "method,problem,dim,run,seed,best_f,error,success,evals,grad_calls,hit_evals,time_s,violation";
+        for (int j = 0; j < D; ++j) runs_csv << ",x" << (j + 1);
+        runs_csv << "\n";
+        for (int r = 0; r < RUNS; ++r) {
+            const RunSlot& sl = slots[(size_t)r];
+            runs_csv << method << "," << problem << "," << dim << "," << r << ","
+                     << (cfg.g.seed_base + (unsigned long long)r) << ","
+                     << numStr(sl.fbest) << ","
+                     << (succ.defined ? numStr(sl.fbest - succ.fstar) : std::string()) << ","
+                     << (succ.defined ? (succ.isSuccess(sl.fbest, sl.violation) ? "1" : "0") : "") << ","
+                     << numStr(sl.evals) << "," << numStr(sl.grads) << ","
+                     << (sl.hit_evals >= 0.0 ? numStr(sl.hit_evals) : std::string()) << ","
+                     << numStr(sl.seconds) << ","
+                     << (constrained ? numStr(sl.violation) : std::string());
+            for (int j = 0; j < D; ++j)
+                runs_csv << "," << (j < (int)sl.xbest.size() ? numStr(sl.xbest[(size_t)j]) : std::string());
+            runs_csv << "\n";
+        }
     }
 
     return 0;

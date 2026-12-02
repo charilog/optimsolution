@@ -196,6 +196,11 @@ def main():
     data_enc = data_enc.replace([np.inf, -np.inf], np.nan)
     data_enc = data_enc.dropna(subset=[target_col])
 
+    # Raw copy (NaN kept): inside each LODO fold the missing values are
+    # filled with the medians of that fold's TRAINING rows only. Filling them
+    # with medians over all rows (as before) let the held-out dataset leak
+    # into the training data of its own fold.
+    data_raw = data_enc.copy()
     for cols in (landscape_cols, meta_cols):
         if cols:
             data_enc[cols] = data_enc[cols].apply(
@@ -217,10 +222,13 @@ def main():
             test_mask = data_enc["dataset"] == held_out
             if train_mask.sum() == 0 or test_mask.sum() == 0:
                 continue
-            X_train = data_enc.loc[train_mask, feature_cols]
+            X_train = data_raw.loc[train_mask, feature_cols]
             y_train = data_enc.loc[train_mask, target_col]
-            X_test = data_enc.loc[test_mask, feature_cols]
+            X_test = data_raw.loc[test_mask, feature_cols]
             y_test = data_enc.loc[test_mask, target_col]
+            fold_med = X_train.median(numeric_only=True)
+            X_train = X_train.fillna(fold_med).fillna(0.0)
+            X_test = X_test.fillna(fold_med).fillna(0.0)
 
             reg = RandomForestRegressor(n_estimators=200, max_depth=4,
                                          min_samples_leaf=1, random_state=42)

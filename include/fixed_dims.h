@@ -93,6 +93,26 @@ inline int getFixedDimOrZero(std::string name) {
 		{"gkls350",   3},
 		{"gkls2100",   2},
 
+        // CEC 2013 Large-Scale Global Optimization suite: defined at
+        // D = 1000, except F13/F14 (20 groups overlapping by 5 variables):
+        // D = 1000 - 5*19 = 905.
+        // init() throws for any other D (see cec2013lsgo_f1.h).
+        {"cec2013lsgof1", 1000},
+        {"cec2013lsgof2", 1000},
+        {"cec2013lsgof3", 1000},
+        {"cec2013lsgof4", 1000},
+        {"cec2013lsgof5", 1000},
+        {"cec2013lsgof6", 1000},
+        {"cec2013lsgof7", 1000},
+        {"cec2013lsgof8", 1000},
+        {"cec2013lsgof9", 1000},
+        {"cec2013lsgof10", 1000},
+        {"cec2013lsgof11", 1000},
+        {"cec2013lsgof12", 1000},
+        {"cec2013lsgof13", 905},
+        {"cec2013lsgof14", 905},
+        {"cec2013lsgof15", 1000},
+
         // -------------------------------------------------
         // 2. CEC 2011 Real-World Optimization Problems
         //    (dimensions from the original tech report and
@@ -125,9 +145,12 @@ inline int getFixedDimOrZero(std::string name) {
         // Original CEC 2011 instance: 20 design parameters
         {"polyphase",    20},
 
-        // Transmission Network Expansion Planning (Garver system)
-        // CEC 2011: 7 binary decision variables
-        {"tnep",         7},
+        // Transmission Network Expansion Planning (Garver system).
+        // CORRECTION: this table said 7, but TNEP::init() always builds one
+        // variable per candidate line, L = 11 (see problems/tnep.cpp), so
+        // the summaries and the GUI reported dimension 7 for an 11-variable
+        // problem.
+        {"tnep",         11},
 
         // Transmission Network Pricing problem
         // CEC 2011: D = 126 continuous decision variables
@@ -169,7 +192,11 @@ inline int getFixedDimOrZero(std::string name) {
         // the actual object and would have misreported this problem's
         // dimension anywhere fixedDimForProblem() is consulted.)
         {"messenger",    14},
-        {"cassini",      22},
+        // CORRECTION: this table said 22 (the dimension of CEC 2011's
+        // Cassini 2), but Cassini::init() always builds K = 6 variables
+        // (see problems/cassini.h): runs were labelled d22 while the
+        // problem -- and the "<N>xD" budget -- were 6-dimensional.
+        {"cassini",      6},
 
         // Heat Exchanger Network design (CEC-style real-world): D = 22
         {"heatexchanger",      22},

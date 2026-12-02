@@ -348,9 +348,17 @@ void PEAO::one_iteration() {
             clampToBounds(candidate2A);
             clampToBounds(candidate2B);
 
-            const double fitnessCandidate1 = eval(candidate1);
-            const double fitnessCandidate2A = eval(candidate2A);
-            const double fitnessCandidate2B = eval(candidate2B);
+            // BUGFIX (budget): three evaluations per individual, but the
+            // budget was only checked after all three, so a run could end
+            // up to 2 evaluations over max_evals (found by --audit). A
+            // candidate that no longer fits in the budget is not evaluated
+            // (+inf: never selected).
+            auto evalInBudget = [&](const Vec& c) {
+                return (prob_->calls() < max_evals_) ? eval(c) : std::numeric_limits<double>::infinity();
+            };
+            const double fitnessCandidate1 = evalInBudget(candidate1);
+            const double fitnessCandidate2A = evalInBudget(candidate2A);
+            const double fitnessCandidate2B = evalInBudget(candidate2B);
 
             Vec candidate2;
             double fitnessCandidate2;

@@ -1,8 +1,10 @@
 #include "cmaes.h"
+#include "eigen_sym.h"
 #include "init.h"
 #include "options.h"
 
 #include <numeric>   // iota
+#include <cmath>
 
 namespace optimsolution {
 
@@ -90,11 +92,15 @@ void CMAES::init()
     bool have_bounds = (static_cast<int>(L.size()) == D &&
                         static_cast<int>(U.size()) == D);
 
-    if (have_bounds) {
-        for (int j = 0; j < D; ++j) {
-            m_[j] = 0.5 * (L[j] + U[j]);
-        }
-    } else {
+    // BUGFIX (centre bias): the mean used to start at the CENTRE of the box.
+    // Many classical benchmarks (sphere, rastrigin, ackley, griewank, ...)
+    // have their optimum exactly there, so this method evaluated the global
+    // optimum with its very first samples (rastrigin, D=10: f = 0 within 200
+    // evaluations) while every population method had to find it. The mean
+    // is now one point drawn with the [init] options (a different start for
+    // every run seed), like the initial population of the other methods.
+    (void)have_bounds;
+    {
         Initializer initSampler;
         initSampler.configure(initopt_);
         auto X0 = initSampler.samplePopulation(*prob_, rng_, 1);
@@ -209,79 +215,25 @@ void CMAES::ensureBounds(Vec& x)
     }
 }
 
-// Jacobi eigen-decomposition for symmetric C_, yields B_ (eigenvectors) and diagD_ = sqrt(eigenvalues)
+// BUGFIX (speed + accuracy): this used a classical Jacobi iteration that
+// searched the whole matrix for the largest off-diagonal element before every
+// rotation (up to 50*D^2 rotations, absolute tolerance 1e-12): O(D^4) per
+// decomposition, so a run on a 120-dimensional problem took hours, and for
+// matrices of small scale it stopped before any rotation. It now uses the
+// Householder + QL routine of include/eigen_sym.h (O(D^3), scale-free).
+// Eigen-decomposition of the symmetric C_: B_ (eigenvectors, columns) and diagD_ = sqrt(eigenvalues)
 void CMAES::updateEigenSystem()
 {
     const int D = prob_->dimension();
     if (D <= 0) return;
 
-    Mat A = C_;   // copy covariance
-
-    // enforce symmetry
-    for (int i = 0; i < D; ++i) {
-        for (int j = i+1; j < D; ++j) {
-            double v = 0.5 * (A[i][j] + A[j][i]);
-            A[i][j] = A[j][i] = v;
-        }
-    }
-
-    // initialize B_ as I
-    B_.assign(D, Vec(D, 0.0));
-    for (int i = 0; i < D; ++i) B_[i][i] = 1.0;
-
-    const int    maxIter = std::max(50 * D * D, 10);
-    const double eps     = 1e-12;
-
-    for (int iter = 0; iter < maxIter; ++iter) {
-        int p = 0, q = 1;
-        double max_off = std::fabs(A[0][1]);
-        for (int i = 0; i < D; ++i) {
-            for (int j = i+1; j < D; ++j) {
-                double v = std::fabs(A[i][j]);
-                if (v > max_off) {
-                    max_off = v;
-                    p = i;
-                    q = j;
-                }
-            }
-        }
-        if (max_off < eps) break;
-
-        double app = A[p][p];
-        double aqq = A[q][q];
-        double apq = A[p][q];
-
-        double phi  = 0.5 * std::atan2(2.0 * apq, (aqq - app));
-        double c    = std::cos(phi);
-        double s    = std::sin(phi);
-
-        // rotate rows & cols p,q in A
-        for (int k = 0; k < D; ++k) {
-            double akp = A[k][p];
-            double akq = A[k][q];
-            A[k][p] = c * akp - s * akq;
-            A[k][q] = s * akp + c * akq;
-        }
-        for (int k = 0; k < D; ++k) {
-            double apk = A[p][k];
-            double aqk = A[q][k];
-            A[p][k] = c * apk - s * aqk;
-            A[q][k] = s * apk + c * aqk;
-        }
-
-        // update eigenvectors B_
-        for (int k = 0; k < D; ++k) {
-            double bkp = B_[k][p];
-            double bkq = B_[k][q];
-            B_[k][p] = c * bkp - s * bkq;
-            B_[k][q] = s * bkp + c * bkq;
-        }
-    }
+    std::vector<double> ev;
+    symmetricEigen(C_, B_, ev);   // B_ columns = eigenvectors
 
     diagD_.assign(D, 0.0);
     for (int i = 0; i < D; ++i) {
-        double val = A[i][i];
-        if (val < 0.0) val = 0.0;
+        double val = ev[i];
+        if (!(val > 0.0)) val = 0.0;
         double d = std::sqrt(val);
         if (d < 1e-16) d = 1e-16;
         diagD_[i] = d;
@@ -348,6 +300,19 @@ void CMAES::one_iteration()
     std::sort(idx.begin(), idx.end(), [&](int a, int b){
         return FX_[a] < FX_[b];
     });
+
+    // BUGFIX (numerical safeguard, found by the integrity audit): the run
+    // continues until the budget is spent, also after the search has
+    // converged to the precision of the mean. sigma then kept shrinking below
+    // one unit in the last place of m; m_new - m_old became a multiple of
+    // that unit, y_step = (m_new - m_old)/sigma grew to ~1e10, sigma
+    // overflowed to inf, the samples became NaN and ensureBounds() put them
+    // at the CENTRE of the box. The state before the update is kept and
+    // restored when the update produces an invalid model; a valid update is
+    // never changed.
+    const Vec m_save = m_, ps_save = p_sigma_, pc_save = p_c_;
+    const Mat C_save = C_;
+    const double sigma_save = sigma_;
 
     // old mean
     Vec m_old = m_;
@@ -431,6 +396,14 @@ void CMAES::one_iteration()
     // --- step-size update (must be LAST, after C update) ---
     // Reference: Hansen tutorial, Section 'The CMA-ES', update order.
     sigma_ *= std::exp( (c_sigma_ / d_sigma_) * (norm_p_sigma / chiN_ - 1.0) );
+    {
+        bool ok = std::isfinite(sigma_) && sigma_ > 0.0;
+        for (int j = 0; ok && j < D; ++j) {
+            ok = std::isfinite(m_[j]) && std::isfinite(p_sigma_[j]) && std::isfinite(p_c_[j]);
+            for (int i = 0; ok && i < D; ++i) ok = std::isfinite(C_[j][i]);
+        }
+        if (!ok) { m_ = m_save; p_sigma_ = ps_save; p_c_ = pc_save; C_ = C_save; sigma_ = sigma_save; }
+    }
 
     // In-run local search: optionally apply to current best
     if (!local_method_.empty() && local_rate_ > 0.0 && prob_->calls() < max_evals_) {
