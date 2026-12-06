@@ -14,7 +14,7 @@ Both use the same optimization code and the same settings file (`optimsolution.c
 
 **What you can do with it**
 
-- **Run many methods on many problems.** It includes differential evolution, particle swarm, evolution strategies, nature-inspired algorithms, local search methods (gradient descent, BFGS, Adam, Nelder-Mead, ...) and multi-objective methods, and it has classical benchmarks, CEC 2013 LSGO / CEC 2017 / CEC 2022 functions and real-world engineering problems.
+- **Run many methods on many problems.** It includes differential evolution, particle swarm, evolution strategies, nature-inspired algorithms, local search methods (gradient descent, BFGS, Adam, Nelder-Mead, ...) and multi-objective methods, and it has classical benchmarks, CEC 2013 LSGO / CEC 2017 / CEC 2022 functions, the BBOB noiseless suite of COCO and real-world engineering problems.
 - **Compare methods fairly.** Fix the budget (number of function evaluations), repeat each run many times with fixed seeds, and get best / mean / standard deviation, success rate and timing. Batch runs produce ranking tables, Wilcoxon and Friedman tests and the U-score report (exported to Excel).
 - **Test how sensitive a method is** to its own parameters, or how a problem changes when its dimension or bounds change.
 - **Control how a run behaves**: choose the stopping rule, the way the starting points are generated, and whether a local search is used inside the run or at its end.
@@ -32,7 +32,7 @@ Both use the same optimization code and the same settings file (`optimsolution.c
 ## Highlights
 
 - **98 single-objective methods** (88 global optimizers + 10 local solvers) and **3 multi-objective methods**, all behind one common `Optimizer` interface.
-- **173 problems**: classical benchmarks, niching/multimodal suites, GKLS classes, **CEC 2017** (29 functions, D = 10/30/50), **CEC 2022**, **CEC 2013 LSGO** (15 large-scale functions), mechanical-design problems, and many real-world applications (space trajectories, power systems, antennas, process engineering, ...).
+- **197 problems**: classical benchmarks, niching/multimodal suites, GKLS classes, **CEC 2017** (29 functions, D = 10/30/50), **BBOB** (24 noiseless functions, official COCO code, any D ≥ 2), **CEC 2022**, **CEC 2013 LSGO** (15 large-scale functions), mechanical-design problems, and many real-world applications (space trajectories, power systems, antennas, process engineering, ...).
 - **Ten GUI run modes**: single run, batch, two kinds of sensitivity analysis, multi-objective (Pareto), meta-dataset pipeline (ELA + ML), neural-network loss-landscape analysis, mid-run algorithm switching (portfolio), benchmark integrity audit, and novelty / equivalence testing of methods.
 - **Rigorous statistics**: rankings, pairwise Wilcoxon, Friedman, and the **U-score** (trial-based dominance, Price et al. 2023) report exported to Excel.
 - **Reproducible and fast**: shared `optimsolution.cfg`, per-run seeds (`seed_base + run_index`), OpenMP-parallel independent runs with results identical to serial execution.
@@ -212,7 +212,7 @@ Usable as stand-alone methods, as the in-run local search (`local_method`), or a
 | `moead` | MOEA/D-DE (decomposition-based, Tchebycheff scalarization) |
 | `mopso` | Multi-Objective Particle Swarm Optimization |
 
-### Problems (173)
+### Problems (197)
 
 #### Classical and synthetic benchmarks
 
@@ -269,6 +269,16 @@ verified against a recompiled copy of the official reference implementation. Eve
 supports **D = 10, 30, 50** (see the source comments in `src/problems/cec2017_f6.h`,
 `cec2017_f8.h`, `cec2017_f14.h`, and `cec2017_f20.h` for the reference-code quirks that are
 deliberately reproduced rather than "fixed").
+
+#### BBOB noiseless suite (COCO)
+
+`bbobf1`, `bbobf2`, ..., `bbobf24`
+
+The 24 noiseless functions of the BBOB test suite (Hansen et al., INRIA RR-6829, 2009), the test suite of the COCO platform. They are evaluated by the **official C code of COCO** (`coco-experiment` 2.8.4, unmodified, BSD-3-Clause, in `src/problems/coco/`), not by a re-implementation; the values were checked against the official Python package `cocoex`. Search domain [-5, 5]^D, any D ≥ 2 (COCO uses 2, 3, 5, 10, 20, 40).
+
+- **Instances:** run *r* (0-based) is solved on instance *r* + 1, so `runs = 15` gives instances 1–15, one run per instance, as in the BBOB protocol.
+- **Error:** the problem returns f(x) − f_opt of its instance, so the known optimum is 0 for every instance and `success_tol = 1e-8` is the usual BBOB target.
+- The folder `bbob/` holds a ready experiment (its own `optimsolution.cfg` with `runs = 15`, and `bbob_batch.txt`); see [Reproducing the ATDE experiments](#reproducing-the-atde-experiments).
 
 #### CEC 2013 Large-Scale Global Optimization (LSGO) functions
 
@@ -421,6 +431,9 @@ local_method = lbfgs
 | `[global]` `csv_enable`, `csv_convergence`, `csv_summary` | Control CSV output (convergence trace and per-run summary). |
 | `[global]` `summary_show_*` | Choose which blocks of the console summary are printed (general, problem, config, performance, calls & success, timing & memory, local search, highlights). |
 | `[global]` `uscore_report` | Export `uscore_report_<timestamp>.xlsx` after a batch run. |
+| `[atde]` `trace_dir` | Non-empty (e.g. `atde_trace`): ATDE writes one CSV per run (`atde_<problem>_d<D>_run<r>_trace.csv`) with the evaluations, best value, turnover share π, success rate, population spread, population size, mode and life of every generation. Off when empty; it does not change the results. |
+| `[atde]` `turnover`, `age_guidance`, `quantile_entry`, `lineage_switch`, `rebirth` | Switch each of the five mechanisms of ATDE on (1) or off (0), for ablation studies. |
+| `[atde]` `turnover_slot`, `turnover_pi` | Ablation only: the slot a successful trial takes (`age` = stalest member, the default; `random`; `cyclic`) and the turnover share (`adaptive` = one-fifth rule, the default, or a fixed value in [0, 1]). |
 | `[stop]` `sim`, `sumRate` | Extra parameters for the similarity/summation-based stop rules. |
 | `[init]` `mu`, `sigma`, `gamma`, `b`, `lambda`, `alpha`, `beta`, `c` | Distribution parameters for the initialization strategies. |
 | `[sensitivity]` | Grid sweeps over method parameters (see below). |
@@ -620,6 +633,22 @@ The `py_scripts/` folder (keep it next to `CMakeLists.txt`) powers the GUI's *Me
 | `train_gap_regressor.py`, `train_gap_regressor_logtransform.py` | Predict the neural-network generalization gap from landscape features. |
 | `bootstrap_lodo_ci.py` | Bootstrap confidence intervals with leave-one-dataset-out (parallelizable via `bootstrap_jobs`). |
 | `run_pilot_batch_mode7.py` | Pilot batch driver for the neural-network landscape mode. |
+| `analyze_results.py` | Run-level analysis of CEC 2017 or BBOB results: errors of every run, best / median / worst / mean error, hit rate (error ≤ 1e-8) and consistency rate, mean ranks, W/T/L, Wilcoxon signed-rank tests with Holm correction (standard library only). |
+| `fig_trace.py` | Figure of the per-generation traces of ATDE (`[atde] trace_dir`): best error, turnover share π and population spread (needs `numpy`, `matplotlib`). |
 
 Dependencies: `pip install pflacco --no-deps`, then `numpy pandas scikit-learn scipy numdifftools SALib` and `pyDOE==0.3.8`. See [`py_scripts/README_python_ela.md`](./py_scripts/README_python_ela.md) for the exact installation notes.
+
+### Reproducing the ATDE experiments
+
+The experiments of the article on ATDE (Age-Turnover Differential Evolution) can be repeated with this version. Commands are for Windows (PowerShell) from the repository folder; on Linux use `build/optimsolution` and `/`.
+
+| What | How |
+|---|---|
+| CEC 2017 comparison (15 methods, D = 10/30/50, 30 runs, 10000·D evaluations) | Run the methods on `cec2017f1`, `cec2017f3` … `cec2017f30` with the main `optimsolution.cfg`, then `python py_scripts\analyze_results.py <results folder> --ref atde --out analysis` (mean ranks, W/T/L, Wilcoxon with Holm, hit and consistency rates). The final value of every run of the article is in `datasets/atde_cec2017_runs.csv`: `python py_scripts\analyze_results.py --from-long datasets\atde_cec2017_runs.csv --ref atde --out analysis` reproduces its tables and tests. |
+| Ablation study | Set the switches of the `[atde]` section (see [Settings](#4-settings-optimsolutioncfg)) for each version, run ATDE once per version into its own folder (e.g. `no_turnover`), then `python py_scripts\analyze_results.py full=atde no_turnover=noturnover no_switch=noswitch --ref atde --zero-mean --tie-relative --tie-tol 1e-6` (each argument is `FOLDER=NAME`). |
+| BBOB (ATDE, L-SRTDE, RDEx-SOP; D = 5/10/20/40; instances 1–15) | `cd bbob`, then `..\build\Release\optimsolution.exe --batch bbob_batch.txt results` and `python ..\py_scripts\analyze_results.py results --ref atde --out analysis`. |
+| Evolution of a run (best error, π, spread on F5, F10, F20, F26, D = 30) | `cd trace`, then `..\build\Release\optimsolution.exe --batch trace_batch.txt results` and `python ..\py_scripts\fig_trace.py atde_trace`. |
+| Computational cost | `optimsolution --complexity --methods atde,lsrtde,... --dims 10,30,50 --problem cec2017f18` (CEC 2017 procedure). |
+
+`analyze_results.py --help` lists all options; `--from-long FILE` reads the final values of all runs from one CSV with the columns `method,function,dim,run,final_f,error`.
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-fig_trace.py -- Figure of the article on ATDE: how the best error, the turnover
+fig_trace.py -- how the best error, the turnover
 share pi and the population spread evolve during a run, on four CEC 2017
 functions in 30 dimensions (median and interquartile range of the 30 runs).
 

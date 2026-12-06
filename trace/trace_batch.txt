@@ -1,4 +1,4 @@
-# Per-generation trace of ATDE for Figure 3 (CEC 2017, D = 30, 30 runs).
+# Per-generation trace of ATDE (best error, turnover share pi, spread) on CEC 2017, D = 30, 30 runs.
 # Run from this folder:  ..\build\Release\optimsolution.exe --batch trace_batch.txt results
 # The traces are written to atde_trace\ ; the figure: python ..\py_scripts\fig_trace.py atde_trace
 methods: atde
