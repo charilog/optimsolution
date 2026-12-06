@@ -130,22 +130,33 @@ def scan(dirs):
     return found, (suites.pop() if suites else None)
 
 
-def read_runs_csv(path, k):
+def read_runs_csv(path, k, hits=None):
     out = {}
     with open(path, newline='', encoding='utf-8') as f:
         for row in csv.DictReader(f):
             r = int(row['run'])
             fb = float(row['best_f'])
             out[r] = fb
+            if hits is not None and 'hit_evals' in row:
+                h = (row.get('hit_evals') or '').strip()
+                hits[r] = float(h) if h not in ('', '-1') else None
     return out
 
 
-def read_convergence_csv(path):
+def read_convergence_csv(path, fstar=None, hits=None):
+    """last best_f of every run; with fstar and hits, also the evaluations at which
+    the error best_f - fstar first fell to 1e-8 or below (None = never)"""
     last = {}
     with open(path, newline='', encoding='utf-8') as f:
         for row in csv.DictReader(f):
             r = int(row['run'])
-            last[r] = float(row['best_f'])      # rows are in order: keep the last
+            fb = float(row['best_f'])
+            last[r] = fb                        # rows are in order: keep the last
+            if hits is not None:
+                if r not in hits:
+                    hits[r] = None
+                if hits[r] is None and fb - fstar <= SUCCESS_THR:
+                    hits[r] = float(row['evals'])
     return last
 
 
@@ -260,6 +271,9 @@ def main():
     ap.add_argument('--tie-tol', type=float, default=1e-9, help='relative tolerance for ties of mean errors (default 1e-9)')
     ap.add_argument('--tie-relative', action='store_true',
                     help='tie only when |a-b| < tie_tol*max(|a|,|b|) (no absolute floor); with --tie-tol 1e-6 this is the rule of the ablation study of ATDE')
+    ap.add_argument('--uscore', action='store_true',
+                    help='also compare speed and accuracy with the trial-based dominance (U-score) of Price, Kumar and Suganthan (2023); '
+                         'needs the time to the target of every run (from *_convergence.csv, the hit_evals column of *_runs.csv or of --from-long)')
     ap.add_argument('--zero-mean', action='store_true',
                     help='do not zero single runs; average the raw errors and record a MEAN error <= 1e-8 as 0 (rule of the ablation study)')
     a = ap.parse_args()
@@ -280,14 +294,19 @@ def main():
         a.runs = 15 if SUITE == 'bbob' else 30
     keep = set(m.strip().lower() for m in a.methods.split(',')) if a.methods else None
     long_finals = defaultdict(dict)
+    long_hits = defaultdict(dict)
     if a.from_long:
         with open(a.from_long, newline='', encoding='utf-8') as f:
             for row in csv.DictReader(f):
                 key = (row['method'].lower(), int(row['function'].lstrip('Ff')), int(row['dim']))
                 long_finals[key][int(row['run'])] = float(row['final_f'])
+                if 'hit_evals' in row:
+                    h = (row.get('hit_evals') or '').strip()
+                    long_hits[key][int(row['run'])] = float(h) if h else None
     os.makedirs(a.out, exist_ok=True)
 
     errors = {}      # (method, k, dim) -> [errors by run]
+    hit_times = {}   # (method, k, dim) -> [evaluations to reach error <= 1e-8, None = never] by run
     sum_only = {}    # (method, k, dim) -> (n_runs, best, mean, sd) from *_summary.csv only
     finals = {}
     for key in sorted(set(found) | set(long_finals)):
@@ -295,8 +314,10 @@ def main():
         if keep and method not in keep:
             continue
         src = found.get(key, {'runs': [], 'convergence': [], 'summary': []})
+        hts = {}
         if key in long_finals:
             fin = long_finals[key]
+            hts = long_hits.get(key, {})
         elif not src['runs'] and not src['convergence'] and src['summary']:
             n, mn, me, sdv = read_summary_csv(pick(src['summary'], 'summary', key))
             fs = fstar_of(k)
@@ -306,9 +327,14 @@ def main():
             sum_only[key] = (n, max(0.0, mn - fs), em, sdv)
             continue
         elif src['runs']:
-            fin = read_runs_csv(pick(src['runs'], 'runs', key), k)
+            fin = read_runs_csv(pick(src['runs'], 'runs', key), k, hts)
+            if src['convergence'] and a.uscore:
+                # time to the target from the convergence trace, with the same resolution
+                # (one point per generation) as for the methods that have only a trace
+                hts = {}
+                read_convergence_csv(pick(src['convergence'], 'convergence', key), fstar_of(k), hts)
         elif src['convergence']:
-            fin = read_convergence_csv(pick(src['convergence'], 'convergence', key))
+            fin = read_convergence_csv(pick(src['convergence'], 'convergence', key), fstar_of(k), hts)
         else:
             continue
         if len(fin) != a.runs:
@@ -320,6 +346,8 @@ def main():
             err = [0.0 if e <= SUCCESS_THR else e for e in err]
         finals[key] = runs
         errors[key] = err
+        if hts and all(r in hts for r in fin):
+            hit_times[key] = [hts[r] for r in sorted(fin)]
 
     if not errors and not sum_only:
         sys.exit('no result files found')
@@ -332,11 +360,18 @@ def main():
     # ---- runs_long.csv
     with open(os.path.join(a.out, 'runs_long.csv'), 'w', newline='') as f:
         w = csv.writer(f)
-        w.writerow(['method', 'function', 'dim', 'run', 'final_f', 'error'])
+        hdr = ['method', 'function', 'dim', 'run', 'final_f', 'error']
+        with_hits = bool(hit_times)
+        w.writerow(hdr + (['hit_evals'] if with_hits else []))
         for key in sorted(errors):
             m, k, d = key
+            ht = hit_times.get(key)
             for r, (fb, e) in enumerate(zip(finals[key], errors[key])):
-                w.writerow([m, f'F{k}', d, r, repr(fb), repr(e)])
+                row = [m, f'F{k}', d, r, repr(fb), repr(e)]
+                if with_hits:
+                    h = ht[r] if ht else None
+                    row.append('' if h is None else f'{h:.0f}')
+                w.writerow(row)
 
     # ---- summary.csv
     summ = {}
@@ -424,6 +459,75 @@ def main():
                     ps.append(p)
                 for row, p, ph in zip(rows, ps, holm(ps)):
                     w.writerow(row + [f'{p:.6g}', f'{ph:.6g}'])
+
+
+    # ---- trial-based dominance (U-score; Price, Kumar & Suganthan, Swarm Evol. Comput. 78, 101287, 2023)
+    if a.uscore:
+        miss = [key for key in errors if key not in hit_times]
+        if miss:
+            sys.exit(f'--uscore: no time to the target for {len(miss)} cells, e.g. {miss[0]} '
+                     '(needs *_convergence.csv, or hit_evals in *_runs.csv / --from-long)')
+
+        def trial_keys(key):
+            # smaller = better: a trial that reached the target (error <= 1e-8) beats one that did not;
+            # two that reached it are ordered by the evaluations they needed, two that did not by the final error
+            return [(0, h) if h is not None else (1, e) for h, e in zip(hit_times[key], errors[key])]
+
+        def u_pair(x, y):
+            """U of trials x against trials y: wins + ties/2"""
+            u = 0.0
+            for p in x:
+                for q in y:
+                    u += 1.0 if p < q else 0.5 if p == q else 0.0
+            return u
+
+        # per problem: every method's trials pooled with those of all others; U = rank sum - n(n+1)/2
+        per_u = {}
+        for d in dims:
+            for k in groups[d]:
+                tk = {m: trial_keys((m, k, d)) for m in methods}
+                for m in methods:
+                    rest = [t for mm in methods if mm != m for t in tk[mm]]
+                    per_u[(m, k, d)] = u_pair(tk[m], rest)
+        with open(os.path.join(a.out, 'uscore.csv'), 'w', newline='') as f:
+            w = csv.writer(f)
+            w.writerow(['method'] + [f'rank_D{d}' for d in dims] + ['rank_all'] + [f'U_D{d}' for d in dims] + ['U_all'])
+            rk = defaultdict(lambda: defaultdict(list))
+            usum = defaultdict(lambda: defaultdict(float))
+            for d in dims:
+                for k in groups[d]:
+                    vals = [-per_u[(m, k, d)] for m in methods]      # larger U = better -> rank 1
+                    for m, rr in zip(methods, avg_ranks(vals, 0.0)):
+                        rk[m][d].append(rr)
+                        rk[m]['all'].append(rr)
+                    for m in methods:
+                        usum[m][d] += per_u[(m, k, d)]
+                        usum[m]['all'] += per_u[(m, k, d)]
+            for m in sorted(methods, key=lambda m: mean(rk[m]['all'])):
+                w.writerow([m] + [f'{mean(rk[m][d]):.3f}' for d in dims + ['all']]
+                           + [f'{usum[m][d]:.1f}' for d in dims + ['all']])
+        # pairwise: on each problem the share of trial pairs that the reference method wins (ties count 1/2);
+        # 0.5 = no difference. W/T/L and Wilcoxon signed-rank test with Holm correction across problems
+        if a.ref:
+            with open(os.path.join(a.out, 'uscore_comparison.csv'), 'w', newline='') as f:
+                w = csv.writer(f)
+                w.writerow(['dim', 'method', 'n_problems', 'wins', 'ties', 'losses', 'p_wilcoxon', 'p_holm'])
+                for d in dims + ['all']:
+                    rows, ps = [], []
+                    keys = ([(k, d) for k in groups[d]] if d != 'all'
+                            else [(k, dd) for dd in dims for k in groups[dd]])
+                    for m in others:
+                        sh = []
+                        for k, dd in keys:
+                            x, y = trial_keys((ref, k, dd)), trial_keys((m, k, dd))
+                            sh.append(u_pair(x, y) / (len(x) * len(y)))
+                        win = sum(1 for v in sh if v > 0.5)
+                        los = sum(1 for v in sh if v < 0.5)
+                        p = wilcoxon([1.0 - v for v in sh], sh, 0.0)
+                        rows.append([d, m, len(sh), win, len(sh) - win - los, los])
+                        ps.append(p)
+                    for row, p, ph in zip(rows, ps, holm(ps)):
+                        w.writerow(row + [f'{p:.6g}', f'{ph:.6g}'])
 
     print(f'{len(allkeys)} method/function/dimension cells ({len(sum_only)} from summary files only), methods: {", ".join(methods)}')
     print(f'results written to {os.path.abspath(a.out)}')
