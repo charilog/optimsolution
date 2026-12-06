@@ -23,6 +23,11 @@ public:
         }
     }
 
+    // Index (0-based) of the run about to start; called by the experiment
+    // loop before init(). Problems with several instances (BBOB) use it to
+    // choose the instance of the run; the others ignore it.
+    virtual void setRunIndex(int /*r*/) {}
+
     virtual int dimension() const { return dim_; }
     virtual const Vec& lb() const { return lb_; }
     virtual const Vec& ub() const { return ub_; }

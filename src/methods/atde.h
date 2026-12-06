@@ -7,6 +7,8 @@
 #include <string>
 #include <cmath>
 #include <cctype>
+#include <fstream>
+#include <memory>
 
 namespace optimsolution {
 
@@ -227,6 +229,21 @@ public:
         use_qentry_      = mc.getBool("quantile_entry", use_qentry_);
         q_               = mc.getDbl("quantile", q_);
         use_turnover_    = mc.getBool("turnover", use_turnover_);
+        {   // ablation only: which slot a born success takes (default: the stalest)
+            std::string v;
+            for (char ch : mc.getStr("turnover_slot", "age"))
+                if (!std::isspace((unsigned char)ch)) v += (char)std::tolower((unsigned char)ch);
+            slot_mode_ = (v == "random") ? 1 : (v == "cyclic") ? 2 : 0;
+        }
+        {   // ablation only: "adaptive" (1/5 rule, default) or a fixed share in [0, 1]
+            std::string v;
+            for (char ch : mc.getStr("turnover_pi", "adaptive"))
+                if (!std::isspace((unsigned char)ch)) v += (char)std::tolower((unsigned char)ch);
+            pi_fixed_ = -1.0;
+            if (v != "adaptive" && !v.empty()) {
+                try { pi_fixed_ = std::min(1.0, std::max(0.0, std::stod(v))); } catch (...) { pi_fixed_ = -1.0; }
+            }
+        }
         turnover_gain_   = mc.getDbl("turnover_gain", turnover_gain_);
         use_age_         = mc.getBool("age_guidance", use_age_);
         muF0_            = mc.getDbl("mu_f0", muF0_);
@@ -262,6 +279,11 @@ public:
         if (!(rebirth_tol_ >= 0.0)) rebirth_tol_ = 0.0;
         if (!(rebirth_spread_ >= 0.0)) rebirth_spread_ = 0.0;
 
+        // trace_dir: non-empty = write one CSV per run with the best value, the turnover
+        // share pi, the success rate and the population spread of every generation
+        // (for the figures of the article; no effect on the search)
+        trace_dir_ = mc.getStr("trace_dir", "");
+        while (!trace_dir_.empty() && std::isspace((unsigned char)trace_dir_.back())) trace_dir_.pop_back();
         local_method_ = mc.getStr("local_method", local_method_);
         for (auto& c : local_method_) c = (char)std::tolower((unsigned char)c);
         double lr = mc.getDbl("local_rate", local_rate_);
@@ -281,6 +303,8 @@ private:
     double meanWL(const std::vector<double>& v, const std::vector<double>& w) const;
     double weightedQuantile(const std::vector<double>& v, const std::vector<double>& w) const;
     void   findLimits(Vec& x, const Vec& parent);
+    double spread() const;          // sqrt of the mean variance per dimension / range^2
+    void   traceRow();
 
 private:
     std::vector<Vec>    X_;
@@ -298,6 +322,11 @@ private:
     double q_{0.95};             // quantile level of the extra Cr entry
     bool   use_turnover_{true};  // false: classic one-to-one replacement, for ablations
     double turnover_gain_{0.3};  // gain g of the 1/5-rule controller of the turnover share
+    int    slot_mode_{0};        // ablation: 0 = stalest slot (ATDE), 1 = random slot, 2 = cyclic slot
+    double pi_fixed_{-1.0};      // ablation: < 0 = adaptive share (ATDE), else fixed turnover share
+    size_t cyc_pos_{0};          // ablation: position of the cyclic slot pointer
+    std::string trace_dir_;      // see configure(): per-generation trace, off when empty
+    std::unique_ptr<std::ofstream> trace_;
     bool   use_age_{true};       // false: uniform pbest / r1 / r2, for ablations
     double muF0_{0.3};           // initial F memory (lineage mode)
     bool   use_switch_{true};    // false: never switch to lineage mode (UDE v4), for ablations

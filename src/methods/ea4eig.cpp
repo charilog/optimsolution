@@ -1,6 +1,7 @@
 #include "ea4eig.h"
 #include "init.h"
 #include "options.h"
+#include "eigen_sym.h"
 
 #include <numeric>
 #include <cctype>
@@ -262,7 +263,8 @@ void EA4Eig::init()
         CBCR_[i] = CR;
     }
 
-    // CMA-ES strategy (simplified, C=I)
+    // CMA-ES strategy (Hansen's purecmaes, as used by the EA4eig reference
+    // code): full covariance matrix C = B diag(D^2) B^T, sigma = range/2.
     const auto& L = prob_->lb();
     const auto& U = prob_->ub();
     double range0 = (D > 0) ? (U[0] - L[0]) : 1.0;
@@ -270,45 +272,9 @@ void EA4Eig::init()
     sigma_ = range0 / 2.0;
     myeps_ = 1e-6;
 
-    mu_ = N_ / 2;
-    if (mu_ < 1) mu_ = 1;
-    weights_.assign(mu_, 0.0);
-    for (int i = 0; i < mu_; ++i) {
-        double wi = std::log(mu_ + 0.5) - std::log((double)(i + 1));
-        weights_[i] = wi;
-    }
-    double sw = 0.0;
-    for (double w : weights_) sw += w;
-    if (sw <= 0.0) sw = 1.0;
-    for (double& w : weights_) w /= sw;
-    double sw2 = 0.0;
-    for (double w : weights_) sw2 += w * w;
-    mueff_ = sw * sw / sw2;
-
-    const double Dd = (double)D;
-    cc_ = (4.0 + mueff_ / Dd) / (Dd + 4.0 + 2.0 * mueff_ / Dd);
-    cs_ = (mueff_ + 2.0) / (Dd + mueff_ + 5.0);
-    c1_ = 2.0 / (std::pow(Dd + 1.3, 2.0) + mueff_);
-    cmu_= std::min(1.0 - c1_,
-                   2.0 * (mueff_ - 2.0 + 1.0 / mueff_) /
-                       (std::pow(Dd + 2.0, 2.0) + mueff_));
-    damps_ = 1.0 + 2.0 *
-        std::max(0.0, std::sqrt((mueff_ - 1.0) / (Dd + 1.0)) - 1.0) + cs_;
-
-    pc_.assign(D, 0.0);
-    ps_.assign(D, 0.0);
-    B_.assign(D * D, 0.0);
-    diagD_.assign(D, 1.0);
-    C_.assign(D * D, 0.0);
-    invsqrtC_.assign(D * D, 0.0);
-    for (int i = 0; i < D; ++i) {
-        B_[i * D + i]        = 1.0;
-        C_[i * D + i]        = 1.0;
-        invsqrtC_[i * D + i] = 1.0;
-    }
-    eigeneval_ = 0;
-    chiN_ = std::sqrt(Dd) *
-            (1.0 - 1.0 / (4.0 * Dd) + 1.0 / (21.0 * Dd * Dd));
+    mu_ = 0;                       // forces setupCMAParams() below
+    setupCMAParams(N_, D);
+    resetCMAState(D);
 
     oldPop_.clear();
     oldPop_.resize(N_);
@@ -735,40 +701,116 @@ void EA4Eig::stepIDE()
 }
 
 // --------------- CMA-ES (simple, with dynamic mu_) ---------------
+// Strategy parameters of CMA-ES for lambda = N offspring and mu = floor(N/2)
+// parents (default settings of Hansen's purecmaes). Recomputed whenever the
+// population size changes, since EA4eig samples one offspring per member and
+// forms the mean from the better half of the CURRENT population.
+void EA4Eig::setupCMAParams(int N, int D)
+{
+    const int mu = std::max(1, N / 2);
+    if (mu == mu_ && (int)weights_.size() == mu) return;
+    mu_ = mu;
+    weights_.assign(mu_, 0.0);
+    double sw = 0.0;
+    for (int i = 0; i < mu_; ++i) {
+        weights_[i] = std::log(mu_ + 0.5) - std::log((double)(i + 1));
+        sw += weights_[i];
+    }
+    if (sw <= 0.0) sw = 1.0;
+    double sw2 = 0.0;
+    for (double& w : weights_) { w /= sw; sw2 += w * w; }
+    // FIX: mueff = (sum w)^2 / sum w^2 with NORMALISED weights, i.e. 1/sum w^2.
+    // The port used the UNnormalised sum in the numerator, which inflated
+    // mueff (and thereby cs, cc, cmu and damps) by a large factor.
+    mueff_ = 1.0 / sw2;
+
+    const double Dd = (double)D;
+    cc_ = (4.0 + mueff_ / Dd) / (Dd + 4.0 + 2.0 * mueff_ / Dd);
+    cs_ = (mueff_ + 2.0) / (Dd + mueff_ + 5.0);
+    c1_ = 2.0 / (std::pow(Dd + 1.3, 2.0) + mueff_);
+    cmu_ = std::min(1.0 - c1_,
+                    2.0 * (mueff_ - 2.0 + 1.0 / mueff_) /
+                        (std::pow(Dd + 2.0, 2.0) + mueff_));
+    damps_ = 1.0 + 2.0 *
+        std::max(0.0, std::sqrt((mueff_ - 1.0) / (Dd + 1.0)) - 1.0) + cs_;
+    chiN_ = std::sqrt(Dd) *
+            (1.0 - 1.0 / (4.0 * Dd) + 1.0 / (21.0 * Dd * Dd));
+}
+
+void EA4Eig::resetCMAState(int D)
+{
+    pc_.assign(D, 0.0);
+    ps_.assign(D, 0.0);
+    B_.assign((size_t)D * D, 0.0);
+    diagD_.assign(D, 1.0);
+    C_.assign((size_t)D * D, 0.0);
+    invsqrtC_.assign((size_t)D * D, 0.0);
+    for (int i = 0; i < D; ++i) {
+        B_[(size_t)i * D + i]        = 1.0;
+        C_[(size_t)i * D + i]        = 1.0;
+        invsqrtC_[(size_t)i * D + i] = 1.0;
+    }
+    eigeneval_ = (int)std::min<long long>(prob_ ? prob_->calls() : 0,
+                                          std::numeric_limits<int>::max());
+}
+
+// C = B diag(D^2) B^T, invsqrtC = B diag(1/D) B^T (purecmaes). Returns false
+// when the decomposition is not usable (non-finite or non-positive spectrum).
+bool EA4Eig::decomposeC(int D)
+{
+    std::vector<std::vector<double>> A(D, std::vector<double>(D, 0.0)), V;
+    std::vector<double> ev;
+    for (int i = 0; i < D; ++i)
+        for (int j = 0; j < D; ++j)
+            A[i][j] = 0.5 * (C_[(size_t)i * D + j] + C_[(size_t)j * D + i]);
+    symmetricEigen(A, V, ev);
+    for (int i = 0; i < D; ++i)
+        if (!std::isfinite(ev[i]) || ev[i] <= 0.0) return false;
+    for (int i = 0; i < D; ++i) {
+        diagD_[i] = std::sqrt(ev[i]);
+        for (int k = 0; k < D; ++k) B_[(size_t)k * D + i] = V[k][i];
+    }
+    for (int a = 0; a < D; ++a)
+        for (int b = 0; b < D; ++b) {
+            double s = 0.0, c = 0.0;
+            for (int i = 0; i < D; ++i) {
+                const double bai = B_[(size_t)a * D + i], bbi = B_[(size_t)b * D + i];
+                s += bai * bbi / diagD_[i];
+                c += bai * bbi * ev[i];
+            }
+            invsqrtC_[(size_t)a * D + b] = s;
+            C_[(size_t)a * D + b]        = c;      // exactly symmetric
+        }
+    return true;
+}
+
+// --------------- CMA-ES -----------------
+// One generation of CMA-ES (Hansen & Ostermeier 2001; update equations of
+// Hansen's purecmaes) inside EA4eig:
+//   * the mean xold is the weighted mean of the better half of the current
+//     population (as in the EA4eig reference code);
+//   * N offspring y_k = xold + sigma * B (D .* z_k), z_k ~ N(0, I); a
+//     coordinate outside the box is set to the midpoint between the bound and
+//     the corresponding coordinate of the previous CMA-ES offspring;
+//   * the best offspring replaces the worst member if it is better (and then
+//     counts as a success of this component in the roulette);
+//   * p_sigma, p_c, C and sigma are updated with the standard rules; B, D and
+//     invsqrtC are refreshed every lambda/(c1+cmu)/D/10 evaluations.
+// FIX: the previous port sampled with C = I and never adapted C, so the
+// component was an isotropic (1, lambda)-ES with step-size control only.
 void EA4Eig::stepCMAES()
 {
     if (!prob_) return;
     const int D = prob_->dimension();
-    int N = N_;
+    const int N = N_;
     if (N < 4) return;
 
-    // If the population has been reduced, mu_ and weights_ are adjusted
-    if (mu_ > N) {
-        mu_ = std::max(1, N / 2);
-        weights_.assign(mu_, 0.0);
-        for (int i = 0; i < mu_; ++i) {
-            double wi = std::log(mu_ + 0.5) - std::log((double)(i + 1));
-            weights_[i] = wi;
-        }
-        double sw = 0.0;
-        for (double w : weights_) sw += w;
-        if (sw <= 0.0) sw = 1.0;
-        for (double& w : weights_) w /= sw;
-        double sw2 = 0.0;
-        for (double w : weights_) sw2 += w * w;
-        mueff_ = sw * sw / sw2;
-
-        const double Dd = (double)D;
-        cc_ = (4.0 + mueff_ / Dd) / (Dd + 4.0 + 2.0 * mueff_ / Dd);
-        cs_ = (mueff_ + 2.0) / (Dd + mueff_ + 5.0);
-        c1_ = 2.0 / (std::pow(Dd + 1.3, 2.0) + mueff_);
-        cmu_= std::min(1.0 - c1_,
-                       2.0 * (mueff_ - 2.0 + 1.0 / mueff_) /
-                           (std::pow(Dd + 2.0, 2.0) + mueff_));
-        damps_ = 1.0 + 2.0 *
-            std::max(0.0, std::sqrt((mueff_ - 1.0) / (Dd + 1.0)) - 1.0) + cs_;
-        chiN_ = std::sqrt(Dd) *
-                (1.0 - 1.0 / (4.0 * Dd) + 1.0 / (21.0 * Dd * Dd));
+    setupCMAParams(N, D);
+    if ((int)C_.size() != D * D) resetCMAState(D);
+    if ((int)oldPop_.size() < N) {
+        const size_t old = oldPop_.size();
+        oldPop_.resize(N);
+        for (size_t k = old; k < (size_t)N; ++k) oldPop_[k] = X_[k];
     }
 
     sortByFitness();
@@ -776,103 +818,128 @@ void EA4Eig::stepCMAES()
     const auto& U = prob_->ub();
 
     Vec xold(D, 0.0);
-    for (int j = 0; j < D; ++j) {
-        for (int i = 0; i < mu_ && i < N; ++i)
+    for (int i = 0; i < mu_ && i < N; ++i)
+        for (int j = 0; j < D; ++j)
             xold[j] += X_[i][j] * weights_[i];
-    }
 
     std::vector<Vec> Pop(N, Vec(D));
     std::vector<double> PopFit(N, std::numeric_limits<double>::infinity());
+    Vec z(D), bdz(D);
     for (int k = 0; k < N; ++k) {
-        Vec z(D);
-        for (int j = 0; j < D; ++j)
-            z[j] = randN01();
+        for (int j = 0; j < D; ++j) z[j] = diagD_[j] * randN01();
+        for (int a = 0; a < D; ++a) {
+            double s = 0.0;
+            for (int i = 0; i < D; ++i) s += B_[(size_t)a * D + i] * z[i];
+            bdz[a] = s;
+        }
         Vec y(D);
-        for (int j = 0; j < D; ++j)
-            y[j] = xold[j] + sigma_ * z[j];
-
         for (int j = 0; j < D; ++j) {
+            y[j] = xold[j] + sigma_ * bdz[j];
             if (y[j] < L[j]) y[j] = 0.5 * (oldPop_[k][j] + L[j]);
             if (y[j] > U[j]) y[j] = 0.5 * (oldPop_[k][j] + U[j]);
         }
         ensureBounds(y);
-        double fy = eval(y);
+        PopFit[k] = eval(y);
         Pop[k] = std::move(y);
-        PopFit[k] = fy;
         if (prob_->calls() >= max_evals_) break;
     }
 
-    // FIX (logic): if the evaluation budget ran out mid-sampling, the
-    // remaining Pop rows are still zero vectors. They must not be copied into
-    // oldPop_ (below), because oldPop_ anchors the bound repair of the next
-    // CMA-ES call — zero anchors would drag repaired points toward the origin.
+    // Offspring not evaluated (budget exhausted mid-sampling) keep the
+    // previous anchors and take no part in the update.
+    int nEval = 0;
     for (int k = 0; k < N; ++k) {
-        if (!std::isfinite(PopFit[k]) && k < (int)oldPop_.size())
-            Pop[k] = oldPop_[k];
+        if (std::isfinite(PopFit[k])) ++nEval;
+        else if (k < (int)oldPop_.size()) Pop[k] = oldPop_[k];
     }
 
     int bestIdx = 0;
-    double bestFit = PopFit[0];
-    for (int k = 1; k < N; ++k) {
-        if (PopFit[k] < bestFit) {
-            bestFit = PopFit[k];
-            bestIdx = k;
-        }
-    }
-
+    for (int k = 1; k < N; ++k)
+        if (PopFit[k] < PopFit[bestIdx]) bestIdx = k;
     int worstIdx = 0;
-    double worstFit = FX_[0];
-    for (int k = 1; k < N; ++k) {
-        if (FX_[k] > worstFit) {
-            worstFit = FX_[k];
-            worstIdx = k;
-        }
-    }
+    for (int k = 1; k < N; ++k)
+        if (FX_[k] > FX_[worstIdx]) worstIdx = k;
 
-    if (bestFit < worstFit) {
+    if (PopFit[bestIdx] < FX_[worstIdx]) {
         X_[worstIdx]  = Pop[bestIdx];
-        FX_[worstIdx] = bestFit;
+        FX_[worstIdx] = PopFit[bestIdx];
         success_[2] += 1;
         ni_[2]      += 1.0;
-        if (bestFit < best_f_) {
-            best_f_ = bestFit;
+        if (PopFit[bestIdx] < best_f_) {
+            best_f_ = PopFit[bestIdx];
             best_x_ = X_[worstIdx];
         }
     }
+
+    oldPop_ = Pop;
+    if (nEval < mu_) return;           // budget exhausted: no model update
 
     std::vector<int> idx(N);
     std::iota(idx.begin(), idx.end(), 0);
     std::sort(idx.begin(), idx.end(),
               [&](int a, int b) { return PopFit[a] < PopFit[b]; });
 
+    const double sig = std::max(sigma_, 1e-300);
     Vec xnew(D, 0.0);
-    for (int j = 0; j < D; ++j) {
-        for (int i = 0; i < mu_ && i < N; ++i)
+    for (int i = 0; i < mu_; ++i)
+        for (int j = 0; j < D; ++j)
             xnew[j] += Pop[idx[i]][j] * weights_[i];
+
+    Vec diff(D);                       // (xmean - xold) / sigma
+    for (int j = 0; j < D; ++j) diff[j] = (xnew[j] - xold[j]) / sig;
+
+    // ps = (1-cs) ps + sqrt(cs(2-cs)mueff) invsqrtC (xmean-xold)/sigma
+    const double cps = std::sqrt(cs_ * (2.0 - cs_) * mueff_);
+    for (int a = 0; a < D; ++a) {
+        double s = 0.0;
+        for (int b = 0; b < D; ++b) s += invsqrtC_[(size_t)a * D + b] * diff[b];
+        ps_[a] = (1.0 - cs_) * ps_[a] + cps * s;
     }
+    double ps_norm = 0.0;
+    for (double v : ps_) ps_norm += v * v;
+    ps_norm = std::sqrt(ps_norm);
 
-    Vec diff(D);
+    const double counteval = (double)prob_->calls();
+    const double lambda    = (double)N;
+    const double hsDen = std::sqrt(std::max(1e-300,
+        1.0 - std::pow(1.0 - cs_, 2.0 * counteval / lambda)));
+    const bool hsig = (ps_norm / hsDen / chiN_) < (1.4 + 2.0 / (D + 1.0));
+
+    const double cpc = std::sqrt(cc_ * (2.0 - cc_) * mueff_);
     for (int j = 0; j < D; ++j)
-        diff[j] = (xnew[j] - xold[j]) / std::max(sigma_, 1e-12);
+        pc_[j] = (1.0 - cc_) * pc_[j] + (hsig ? cpc * diff[j] : 0.0);
 
-    for (int j = 0; j < D; ++j)
-        ps_[j] = (1.0 - cs_) * ps_[j] +
-                 std::sqrt(cs_ * (2.0 - cs_) * mueff_) * diff[j];
+    // C = (1-c1-cmu) C + c1 (pc pc' + (1-hsig) cc(2-cc) C) + cmu artmp W artmp'
+    std::vector<Vec> art(mu_, Vec(D));
+    for (int i = 0; i < mu_; ++i)
+        for (int j = 0; j < D; ++j)
+            art[i][j] = (Pop[idx[i]][j] - xold[j]) / sig;
+    const double keep = 1.0 - c1_ - cmu_ +
+                        (hsig ? 0.0 : c1_ * cc_ * (2.0 - cc_));
+    for (int a = 0; a < D; ++a)
+        for (int b = a; b < D; ++b) {
+            double rmu = 0.0;
+            for (int i = 0; i < mu_; ++i) rmu += weights_[i] * art[i][a] * art[i][b];
+            const double v = keep * C_[(size_t)a * D + b] +
+                             c1_ * pc_[a] * pc_[b] + cmu_ * rmu;
+            C_[(size_t)a * D + b] = v;
+            C_[(size_t)b * D + a] = v;
+        }
 
-    double ps_norm_sq = 0.0;
-    for (double val : ps_) ps_norm_sq += val * val;
-
-    for (int j = 0; j < D; ++j)
-        pc_[j] = (1.0 - cc_) * pc_[j] +
-                 std::sqrt(cc_ * (2.0 - cc_) * mueff_) * diff[j];
-
-    double ps_norm = std::sqrt(ps_norm_sq);
     sigma_ *= std::exp((cs_ / damps_) * (ps_norm / chiN_ - 1.0));
-    if (!std::isfinite(sigma_) || sigma_ < 1e-12 || sigma_ > 1e6) {
-        sigma_ = (U[0] - L[0]) / 2.0;
-    }
 
-    oldPop_ = Pop;
+    // B, D and invsqrtC from C (lazy update, purecmaes schedule).
+    bool ok = std::isfinite(sigma_) && sigma_ > 1e-12 && sigma_ < 1e6;
+    if (ok && counteval - eigeneval_ > lambda / (c1_ + cmu_) / D / 10.0) {
+        eigeneval_ = (int)std::min<double>(counteval, std::numeric_limits<int>::max());
+        ok = decomposeC(D);
+    }
+    for (int i = 0; ok && i < D * D; ++i) ok = std::isfinite(C_[i]);
+    if (!ok) {
+        // Numerical safeguard (not in purecmaes): restart the search
+        // distribution of this component.
+        sigma_ = (U[0] - L[0]) / 2.0;
+        resetCMAState(D);
+    }
 }
 
 // --------------- jSO -----------------

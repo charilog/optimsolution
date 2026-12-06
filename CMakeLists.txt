@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(optimsolution LANGUAGES CXX)
+project(optimsolution LANGUAGES C CXX)
 
 # ---------------------------------------------------------------------
 # Global C++ settings
@@ -22,6 +22,8 @@ endif()
 # Core library
 # ---------------------------------------------------------------------
 add_library(optimcore
+    src/problems/bbob.cpp
+    src/problems/coco/bbob_coco.c
     src/problems/rastrigin.cpp
     src/problems/rosenbrock.cpp
     src/problems/potential.cpp

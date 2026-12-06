@@ -2,6 +2,8 @@
 #include "init.h"
 #include <numeric>
 #include <utility>
+#include <filesystem>
+#include <iomanip>
 
 namespace optimsolution {
 
@@ -72,6 +74,29 @@ void ATDE::findLimits(Vec& x, const Vec& parent) {
     }
 }
 
+double ATDE::spread() const {
+    const int D = prob_->dimension();
+    const int n = static_cast<int>(X_.size());
+    if (n < 1 || D < 1) return 0.0;
+    double v = 0.0;
+    for (int j = 0; j < D; ++j) {
+        double m = 0.0, q = 0.0;
+        for (int k = 0; k < n; ++k) m += X_[k][j];
+        m /= n;
+        for (int k = 0; k < n; ++k) q += (X_[k][j] - m) * (X_[k][j] - m);
+        const double rg = prob_->ub()[j] - prob_->lb()[j];
+        v += q / n / (rg * rg);
+    }
+    return std::sqrt(std::max(v / D, 0.0));
+}
+
+void ATDE::traceRow() {
+    if (!trace_ || !*trace_) return;
+    (*trace_) << prob_->calls() << ',' << std::setprecision(17) << best_f_ << ','
+              << piT_ << ',' << sr_ << ',' << spread() << ',' << X_.size() << ','
+              << (lineage_ ? 1 : 0) << ',' << lives_ << '\n';
+}
+
 void ATDE::init() {
     if (!prob_) return;
     const int D = prob_->dimension();
@@ -119,6 +144,17 @@ void ATDE::init() {
     histP_.clear();
     life0_ = 0.0;
     lives_ = 1;
+
+    trace_.reset();
+    if (!trace_dir_.empty()) {
+        std::error_code ec;
+        std::filesystem::create_directories(trace_dir_, ec);
+        const std::string fn = trace_dir_ + "/atde_" + prob_->name() + "_d" + std::to_string(D) +
+                               "_run" + std::to_string(run_index_ < 0 ? 0 : run_index_) + "_trace.csv";
+        trace_ = std::make_unique<std::ofstream>(fn);
+        if (*trace_) (*trace_) << "evals,best_f,pi,sr,spread,pop,lineage,life\n";
+        traceRow();
+    }
 
     updateStop(FX_);
     printBest();
@@ -275,7 +311,8 @@ void ATDE::one_iteration() {
 
     // ---- 1/5-rule controller of the turnover share (turnover mode) / trail share (lineage mode) ----
     if (use_turnover_)
-        piT_ = std::min(1.0, std::max(0.0, piT_ + turnover_gain_ * (0.2 - SR) / 0.2));
+        piT_ = (pi_fixed_ >= 0.0) ? pi_fixed_
+                                  : std::min(1.0, std::max(0.0, piT_ + turnover_gain_ * (0.2 - SR) / 0.2));
 
     // ---- ages: 0 for members whose trial succeeded, +1 for the others ----
     for (int i = 0; i < N; ++i) age_[i] = (evaluated[i] && Ft[i] <= FX_[i]) ? 0 : age_[i] + 1;
@@ -296,14 +333,28 @@ void ATDE::one_iteration() {
         for (int k : succ) if (inPlace[k]) { X_[k] = Xt[k]; FX_[k] = Ft[k]; }
         std::vector<int> stale;                       // unsuccessful members, stalest first
         for (int k = 0; k < N; ++k) if (!isSucc[k]) stale.push_back(k);
-        std::stable_sort(stale.begin(), stale.end(), [&](int a, int b) {
-            return age_[a] != age_[b] ? age_[a] > age_[b] : FX_[a] > FX_[b];
-        });
+        if (slot_mode_ == 0) {
+            std::stable_sort(stale.begin(), stale.end(), [&](int a, int b) {
+                return age_[a] != age_[b] ? age_[a] > age_[b] : FX_[a] > FX_[b];
+            });
+        } else if (slot_mode_ == 1) {
+            // ablation: the slots are taken in random order
+            std::shuffle(stale.begin(), stale.end(), rng_);
+        } else if (!stale.empty()) {
+            // ablation: the slots are taken in cyclic order of the population
+            // index, starting where the previous generation stopped
+            const size_t n = static_cast<size_t>(N);
+            const size_t start = cyc_pos_ % n;
+            std::stable_sort(stale.begin(), stale.end(), [&](int a, int b) {
+                return (static_cast<size_t>(a) + n - start) % n < (static_cast<size_t>(b) + n - start) % n;
+            });
+        }
         size_t q = 0;
         for (int k : born) {
             if (q >= stale.size()) { X_[k] = Xt[k]; FX_[k] = Ft[k]; continue; }
             const int sl = stale[q++];
             X_[sl] = Xt[k]; FX_[sl] = Ft[k]; age_[sl] = 0;
+            if (slot_mode_ == 2) cyc_pos_ = static_cast<size_t>(sl) + 1;
         }
     } else {
         for (int k : succ) { X_[k] = Xt[k]; FX_[k] = Ft[k]; }
@@ -435,6 +486,7 @@ void ATDE::one_iteration() {
         }
     }
 
+    traceRow();
     updateStop(FX_);
     printBest();
 }

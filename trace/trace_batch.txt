@@ -1,0 +1,6 @@
+# Per-generation trace of ATDE for Figure 3 (CEC 2017, D = 30, 30 runs).
+# Run from this folder:  ..\build\Release\optimsolution.exe --batch trace_batch.txt results
+# The traces are written to atde_trace\ ; the figure: python ..\py_scripts\fig_trace.py atde_trace
+methods: atde
+problems: cec2017f5,cec2017f10,cec2017f20,cec2017f26
+dims: 30

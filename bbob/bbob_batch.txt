@@ -1,0 +1,7 @@
+# BBOB noiseless suite (functions f1-f24, instances 1-15, one run each),
+# with the configuration in this folder (runs = 15, budget 10000 x D, as in the CEC 2017 experiments).
+# Run from this folder:   ..\build\Release\optimsolution.exe --batch bbob_batch.txt results
+# Analyse:                python ..\py_scripts\analyze_results.py results --ref atde --out analysis
+methods: atde,lsrtde,rdex
+problems: bbobf1,bbobf2,bbobf3,bbobf4,bbobf5,bbobf6,bbobf7,bbobf8,bbobf9,bbobf10,bbobf11,bbobf12,bbobf13,bbobf14,bbobf15,bbobf16,bbobf17,bbobf18,bbobf19,bbobf20,bbobf21,bbobf22,bbobf23,bbobf24
+dims: 5,10,20,40

@@ -46,6 +46,7 @@
 #include "problems/fmsynth.h"
 #include "problems/gallagher101.h"
 #include "problems/gallagher21.h"
+#include "problems/bbob.h"
 #include "problems/heatexchanger.h"
 #include "problems/himmelblau.h"
 #include "problems/hydrothermal.h"
@@ -414,6 +415,11 @@ std::unique_ptr<Problem> makeProblem(const std::string& raw) {
 	if (name == "cec2022composition2") return std::make_unique<optimsolution::CEC2022Composition2>();
 	if (name == "cec2022composition6") return std::make_unique<optimsolution::CEC2022Composition6>();
 	if (name == "cec2022composition7") return std::make_unique<optimsolution::CEC2022Composition7>();
+	if (name.rfind("bbobf", 0) == 0 && name.size() > 5 &&
+	    name.find_first_not_of("0123456789", 5) == std::string::npos) {
+		const int fid = std::stoi(name.substr(5));
+		if (fid >= 1 && fid <= 24) return std::make_unique<optimsolution::BBOB>(fid);
+	}
 	if (name == "cec2017f1") return std::make_unique<optimsolution::CEC2017F1>();
 	if (name == "cec2017f3") return std::make_unique<optimsolution::CEC2017F3>();
 	if (name == "cec2017f4") return std::make_unique<optimsolution::CEC2017F4>();
@@ -592,7 +598,7 @@ std::vector<std::string> listProblemNames() {
     // NOTE: keep this list in sync with makeProblem().
     // Returned identifiers are short names accepted by the CLI/GUI.
     return {
-        "datacentercooling","smartportenergy","weatherirrigation","cec2022composition7","cec2022composition6","cec2022composition2","cec2022composition1","cec2022hybrid6","cec2022hybrid10","cec2022hybrid2","cec2022levy", "cec2022noncontinuousrastrigin","cec2022schafferf7","cec2022rosenbrock","cec2022zakharov","cec2017f1","cec2017f3","cec2017f4","cec2017f5","cec2017f6","cec2017f7","cec2017f8","cec2017f9","cec2017f10","cec2017f11","cec2017f12","cec2017f13","cec2017f14","cec2017f15","cec2017f16","cec2017f17","cec2017f18","cec2017f19","cec2017f20","cec2017f21","cec2017f22","cec2017f23","cec2017f24","cec2017f25","cec2017f26","cec2017f27","cec2017f28","cec2017f29","cec2017f30","cec2013lsgof1","cec2013lsgof2","cec2013lsgof3","cec2013lsgof4","cec2013lsgof5","cec2013lsgof6","cec2013lsgof7","cec2013lsgof8","cec2013lsgof9","cec2013lsgof10","cec2013lsgof11","cec2013lsgof12","cec2013lsgof13","cec2013lsgof14","cec2013lsgof15","zdt1","zdt2","zdt3","zdt4","rastrigin","rosenbrock","potential","ackley","sphere","griewank","levy",
+        "datacentercooling","smartportenergy","weatherirrigation","cec2022composition7","cec2022composition6","cec2022composition2","cec2022composition1","cec2022hybrid6","cec2022hybrid10","cec2022hybrid2","cec2022levy", "cec2022noncontinuousrastrigin","cec2022schafferf7","cec2022rosenbrock","cec2022zakharov","bbobf1","bbobf2","bbobf3","bbobf4","bbobf5","bbobf6","bbobf7","bbobf8","bbobf9","bbobf10","bbobf11","bbobf12","bbobf13","bbobf14","bbobf15","bbobf16","bbobf17","bbobf18","bbobf19","bbobf20","bbobf21","bbobf22","bbobf23","bbobf24","cec2017f1","cec2017f3","cec2017f4","cec2017f5","cec2017f6","cec2017f7","cec2017f8","cec2017f9","cec2017f10","cec2017f11","cec2017f12","cec2017f13","cec2017f14","cec2017f15","cec2017f16","cec2017f17","cec2017f18","cec2017f19","cec2017f20","cec2017f21","cec2017f22","cec2017f23","cec2017f24","cec2017f25","cec2017f26","cec2017f27","cec2017f28","cec2017f29","cec2017f30","cec2013lsgof1","cec2013lsgof2","cec2013lsgof3","cec2013lsgof4","cec2013lsgof5","cec2013lsgof6","cec2013lsgof7","cec2013lsgof8","cec2013lsgof9","cec2013lsgof10","cec2013lsgof11","cec2013lsgof12","cec2013lsgof13","cec2013lsgof14","cec2013lsgof15","zdt1","zdt2","zdt3","zdt4","rastrigin","rosenbrock","potential","ackley","sphere","griewank","levy",
         "booth","beale","matyas","mccormick","colville","dixonprice","trid","powell","alpine1","salomon","whitley","perm",
         "cassini1","sagas","gtoc1","rosetta","stirredtankreactor",
         "weldedbeam","speedreducer","pressurevessel","springdesign","cantileverbeam","threebartruss","geartrain",

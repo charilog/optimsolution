@@ -1600,6 +1600,7 @@ int main(int argc, char** argv){
         auto p = makeProblem(problem);
         if (!p) return 2;
 
+        p->setRunIndex(r);   // BBOB: run r uses instance r+1 (src/problems/bbob.h)
         p->init(dim);
         p->setMaxEvaluations(cfg.g.max_evals);
 

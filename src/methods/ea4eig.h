@@ -84,7 +84,7 @@ private:
     int    Tcurr_{0};
     double SRT_{0.0};
 
-    // --- CMA-ES parameters (simplified) ---
+    // --- CMA-ES parameters (purecmaes, full covariance matrix) ---
     double              sigma_{0.0};
     double              myeps_{1e-6};
     int                 mu_{0};
@@ -93,10 +93,10 @@ private:
     double              cc_{0.0}, cs_{0.0}, c1_{0.0}, cmu_{0.0}, damps_{0.0};
     std::vector<double> pc_;
     std::vector<double> ps_;
-    std::vector<double> B_;         // D x D, identity
-    std::vector<double> diagD_;     // D, all 1
-    std::vector<double> C_;         // D x D, identity
-    std::vector<double> invsqrtC_;  // D x D, identity
+    std::vector<double> B_;         // D x D, eigenvectors of C (columns)
+    std::vector<double> diagD_;     // D, square roots of the eigenvalues of C
+    std::vector<double> C_;         // D x D, covariance matrix
+    std::vector<double> invsqrtC_;  // D x D, C^(-1/2)
     int                 eigeneval_{0};
     double              chiN_{0.0};
     std::vector<Vec>    oldPop_;
@@ -145,6 +145,9 @@ private:
     void stepCobide();
     void stepIDE();
     void stepCMAES();
+    void setupCMAParams(int N, int D);
+    void resetCMAState(int D);
+    bool decomposeC(int D);
     void stepJSO();
 };
 
