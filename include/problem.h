@@ -43,9 +43,22 @@ public:
 #pragma omp atomic
 #endif
         ++calls_;
-        return evaluate_core(x);
+        const double f = evaluate_core(x);
+        // exact time to the success target: the number of the evaluation that
+        // first reached it (see setHitTarget(); used for hit_evals)
+        if (hit_on_ && first_hit_ < 0 && f <= hit_target_) {
+#ifdef _OPENMP
+#pragma omp critical(optimsolution_first_hit)
+#endif
+            if (first_hit_ < 0) first_hit_ = calls_;
+        }
+        return f;
     }
     virtual double evaluate_core(const Vec& x) = 0;
+
+    // Success target for the exact first-hit evaluation (Optimizer::run() sets it).
+    void setHitTarget(bool on, double target) { hit_on_ = on; hit_target_ = target; first_hit_ = -1; }
+    long long firstHitCall() const { return first_hit_; }
 
     // ---------------- Multi-objective (optional, additive) ----------------
     // Default: 1 objective, forwarding to evaluate_core(). This means every
@@ -281,6 +294,9 @@ protected:
     Vec  lb_, ub_;
     std::vector<std::pair<Vec,Vec>> boundsStack_;  // see pushShrunkBounds()/popBounds()
     long long calls_{0};
+    bool      hit_on_{false};       // see setHitTarget()
+    double    hit_target_{0.0};
+    long long first_hit_{-1};
     long long grad_calls_{0};
     long long multi_calls_{0};
     long long max_evals_{std::numeric_limits<long long>::max()};

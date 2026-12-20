@@ -94,7 +94,7 @@ void ATDE::traceRow() {
     if (!trace_ || !*trace_) return;
     (*trace_) << prob_->calls() << ',' << std::setprecision(17) << best_f_ << ','
               << piT_ << ',' << sr_ << ',' << spread() << ',' << X_.size() << ','
-              << (lineage_ ? 1 : 0) << ',' << lives_ << '\n';
+              << (lineage_ ? 1 : 0) << ',' << lives_ << ',' << last_succ_ << ',' << last_turn_ << '\n';
 }
 
 void ATDE::init() {
@@ -152,7 +152,7 @@ void ATDE::init() {
         const std::string fn = trace_dir_ + "/atde_" + prob_->name() + "_d" + std::to_string(D) +
                                "_run" + std::to_string(run_index_ < 0 ? 0 : run_index_) + "_trace.csv";
         trace_ = std::make_unique<std::ofstream>(fn);
-        if (*trace_) (*trace_) << "evals,best_f,pi,sr,spread,pop,lineage,life\n";
+        if (*trace_) (*trace_) << "evals,best_f,pi,sr,spread,pop,lineage,life,succ,turn\n";
         traceRow();
     }
 
@@ -312,7 +312,7 @@ void ATDE::one_iteration() {
     // ---- 1/5-rule controller of the turnover share (turnover mode) / trail share (lineage mode) ----
     if (use_turnover_)
         piT_ = (pi_fixed_ >= 0.0) ? pi_fixed_
-                                  : std::min(1.0, std::max(0.0, piT_ + turnover_gain_ * (0.2 - SR) / 0.2));
+                                  : std::min(1.0, std::max(0.0, piT_ + turnover_gain_ * (turnover_target_ - SR) / turnover_target_));
 
     // ---- ages: 0 for members whose trial succeeded, +1 for the others ----
     for (int i = 0; i < N; ++i) age_[i] = (evaluated[i] && Ft[i] <= FX_[i]) ? 0 : age_[i] + 1;
@@ -351,12 +351,17 @@ void ATDE::one_iteration() {
         }
         size_t q = 0;
         for (int k : born) {
+            // no unsuccessful member left to give up its slot: the trial replaces its parent
             if (q >= stale.size()) { X_[k] = Xt[k]; FX_[k] = Ft[k]; continue; }
             const int sl = stale[q++];
             X_[sl] = Xt[k]; FX_[sl] = Ft[k]; age_[sl] = 0;
             if (slot_mode_ == 2) cyc_pos_ = static_cast<size_t>(sl) + 1;
         }
+        last_succ_ = static_cast<int>(succ.size());
+        last_turn_ = static_cast<int>(q);
     } else {
+        last_succ_ = static_cast<int>(succ.size());
+        last_turn_ = 0;
         for (int k : succ) { X_[k] = Xt[k]; FX_[k] = Ft[k]; }
     }
 

@@ -28,9 +28,9 @@ namespace optimsolution
         double seconds{0.0};
         int iters{0};
         // Evaluations used when best_f first reached the success target (see
-        // Optimizer::setSuccessTarget()), measured at the end of the
-        // iteration in which it happened; -1 = target never reached or no
-        // target set.
+        // Optimizer::setSuccessTarget()): the number of the evaluation that
+        // first reached it (Problem::firstHitCall()); -1 = target never
+        // reached or no target set.
         long long hitEvals{-1};
         // How many local searches actually ran in this run (in-run, i.e.
         // local_rate, and end-of-run refinement).
@@ -156,6 +156,7 @@ namespace optimsolution
             stop_.configure(topt_, pop_);
             profiler_.startRun(prob_ ? prob_->calls() : 0);
             hit_evals_ = -1;
+            if (prob_) prob_->setHitTarget(has_success_target_, success_target_);
             ls_inrun_calls_ = 0;
             ls_end_calls_ = 0;
             printed_any_ = false;
@@ -305,10 +306,15 @@ namespace optimsolution
         // See setSuccessTarget(): first time best_f reaches the target.
         void recordSuccessHit()
         {
-            if (has_success_target_ && hit_evals_ < 0 && prob_ &&
-                std::isfinite(best_f_) && best_f_ <= success_target_)
+            if (has_success_target_ && hit_evals_ < 0 && prob_)
             {
-                hit_evals_ = prob_->calls();
+                // the evaluation that first reached the target, counted by the
+                // problem itself; otherwise (e.g. a point evaluated outside
+                // evaluate()) the end of the iteration in which best_f reached it
+                const long long h = prob_->firstHitCall();
+                if (h >= 0) hit_evals_ = h;
+                else if (std::isfinite(best_f_) && best_f_ <= success_target_)
+                    hit_evals_ = prob_->calls();
             }
         }
 

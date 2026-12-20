@@ -245,6 +245,8 @@ public:
             }
         }
         turnover_gain_   = mc.getDbl("turnover_gain", turnover_gain_);
+        // target success rate of the controller of pi (0.2 = one-fifth rule of ATDE; other values for ablations)
+        turnover_target_ = mc.getDbl("turnover_target", turnover_target_);
         use_age_         = mc.getBool("age_guidance", use_age_);
         muF0_            = mc.getDbl("mu_f0", muF0_);
         use_switch_      = mc.getBool("lineage_switch", use_switch_);
@@ -274,6 +276,7 @@ public:
         pbest_ = std::min(std::max(pbest_, 0.0), 1.0);
         q_     = std::min(std::max(q_, 0.0), 1.0);
         if (turnover_gain_ < 0.0) turnover_gain_ = 0.0;
+        if (!(turnover_target_ > 0.0 && turnover_target_ < 1.0)) turnover_target_ = 0.2;
         if (f_sigma_ < 0.0) f_sigma_ = 0.0;
         sr0_ = std::min(std::max(sr0_, 0.0), 1.0);
         if (!(rebirth_tol_ >= 0.0)) rebirth_tol_ = 0.0;
@@ -322,6 +325,9 @@ private:
     double q_{0.95};             // quantile level of the extra Cr entry
     bool   use_turnover_{true};  // false: classic one-to-one replacement, for ablations
     double turnover_gain_{0.3};  // gain g of the 1/5-rule controller of the turnover share
+    double turnover_target_{0.2}; // target success rate of that controller (1/5)
+    int    last_succ_{0};        // trace: successful trials of the last generation
+    int    last_turn_{0};        // trace: of these, the ones that took another member's slot
     int    slot_mode_{0};        // ablation: 0 = stalest slot (ATDE), 1 = random slot, 2 = cyclic slot
     double pi_fixed_{-1.0};      // ablation: < 0 = adaptive share (ATDE), else fixed turnover share
     size_t cyc_pos_{0};          // ablation: position of the cyclic slot pointer

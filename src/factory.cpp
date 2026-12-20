@@ -186,6 +186,8 @@
 #include "methods/rembo.h"
 #include "methods/ccdg2.h"
 #include "methods/shadeils.h"
+#include "methods/grace.h"
+#include "methods/qhop.h"
 #include "methods/mts.h"
 #include "methods/mos.h"
 #include "methods/mlshadespa.h"
@@ -257,6 +259,28 @@
 #include "methods/alo.h"
 #include "methods/hho.h"
 #include "methods/mfo.h"
+#include "methods/bbo.h"
+#include "methods/clonalg.h"
+#include "methods/ssa.h"
+#include "methods/ao.h"
+#include "methods/hgs.h"
+#include "methods/runopt.h"
+#include "methods/info.h"
+#include "methods/rime.h"
+#include "methods/gjo.h"
+#include "methods/bwo.h"
+#include "methods/ngo.h"
+#include "methods/dbo.h"
+#include "methods/golf.h"
+#include "methods/avoa.h"
+#include "methods/rsa.h"
+#include "methods/da.h"
+#include "methods/coa.h"
+#include "methods/shade.h"
+#include "methods/rcmaes.h"
+#include "methods/direct.h"
+#include "methods/chs.h"
+#include "methods/fbtde.h"
 #include "methods/mvo.h"
 #include "methods/sma.h"
 #include "methods/mpa.h"
@@ -283,7 +307,7 @@
 
 
 // local methods
-#include "methods/local_methods.h"
+#include "local_methods.h"
 
 // multi-objective methods (optional; additive)
 #include "methods/nsga2.h"
@@ -489,6 +513,8 @@ std::unique_ptr<Optimizer> makeMethod(const std::string& raw) {
 	if (name == "rembo") return std::unique_ptr<Optimizer>(new REMBO());
 	if (name == "ccdg2") return std::unique_ptr<Optimizer>(new CCDG2());
 	if (name == "shadeils") return std::unique_ptr<Optimizer>(new SHADEILS());
+	if (name == "grace") return std::unique_ptr<Optimizer>(new GRACE());
+	if (name == "qhop") return std::unique_ptr<Optimizer>(new QHOP());
 	if (name == "mts") return std::unique_ptr<Optimizer>(new MTS());
 	if (name == "mos") return std::unique_ptr<Optimizer>(new MOS());
 	if (name == "mlshadespa") return std::unique_ptr<Optimizer>(new MLSHADESPA());
@@ -585,9 +611,37 @@ std::unique_ptr<Optimizer> makeMethod(const std::string& raw) {
 	if (name == "apso") return std::make_unique<optimsolution::APSO>();
 	if (name == "dmspso") return std::make_unique<optimsolution::DMSPSO>();
 	
+    // Nature-inspired methods added 2026 (sources in each header)
+    if (name == "bbo")     return std::make_unique<optimsolution::BBO>();
+    if (name == "clonalg") return std::make_unique<optimsolution::CLONALG>();
+    if (name == "ssa")     return std::make_unique<optimsolution::SSA>();
+    if (name == "ao")      return std::make_unique<optimsolution::AO>();
+    if (name == "hgs")     return std::make_unique<optimsolution::HGS>();
+    if (name == "run")     return std::make_unique<optimsolution::RUN>();
+    if (name == "info")    return std::make_unique<optimsolution::INFO>();
+    if (name == "rime")    return std::make_unique<optimsolution::RIME>();
+    if (name == "gjo")    return std::make_unique<optimsolution::GJO>();
+    if (name == "bwo")    return std::make_unique<optimsolution::BWO>();
+    if (name == "ngo")    return std::make_unique<optimsolution::NGO>();
+    if (name == "dbo")    return std::make_unique<optimsolution::DBO>();
+    if (name == "golf")   return std::make_unique<optimsolution::GolfOA>();
+    if (name == "avoa")   return std::make_unique<optimsolution::AVOA>();
+    if (name == "rsa")    return std::make_unique<optimsolution::RSA>();
+    if (name == "da")     return std::make_unique<optimsolution::DA>();
+    if (name == "coa")    return std::make_unique<optimsolution::COA>();
+    if (name == "jade")       return std::make_unique<optimsolution::SHADEFamily>(optimsolution::SHADEFamily::Kind::JADE);
+    if (name == "shade")      return std::make_unique<optimsolution::SHADEFamily>(optimsolution::SHADEFamily::Kind::SHADE);
+    if (name == "lshade")     return std::make_unique<optimsolution::SHADEFamily>(optimsolution::SHADEFamily::Kind::LSHADE);
+    if (name == "ipopcmaes")  return std::make_unique<optimsolution::RestartCMAES>(false);
+    if (name == "bipopcmaes") return std::make_unique<optimsolution::RestartCMAES>(true);
+    if (name == "direct")     return std::make_unique<optimsolution::DIRECT>(false);
+    if (name == "directl")    return std::make_unique<optimsolution::DIRECT>(true);
+    if (name == "chs")        return std::make_unique<optimsolution::CHS>();
+    if (name == "fbtde")      return std::make_unique<optimsolution::FBTDE>();
+
     // Local methods gd/lbfgs/bfgs/nm/cg/ncg/adam: one name each, a real
     // stand-alone optimizer in every run mode, and the same name/section as
-    // local_method / end_local_method (see src/methods/local_methods.h).
+    // local_method / end_local_method (see include/local_methods.h).
     if (LocalMethod::isLocalName(name)) return std::make_unique<LocalMethod>(name);
 	
 
@@ -628,10 +682,10 @@ std::vector<std::string> listAblationVariantNames() {
 std::vector<std::string> listMethodNames() {
     // NOTE: keep this list in sync with makeMethod().
     return {
-        "sparq","lsrtde","imspsodni","spso2011","hclpso","olpso","glpso","apso","dmspso","mscso","emscso","turbo","rembo","ccdg2","shadeils","mts","mos","mlshadespa","ccrdg3","snake","flood","cpo","wso","cso","lmmaes","vkdcmaes","rmes","mmes","lmcmaes","lracmaes","nlshadelbc","gahs","ude","atde", "arq","arq2","de","pso","ga","gd","aco","acor","sa","woa","mewoa","abc","gwo","rdex","rde","peao",
+        "sparq","lsrtde","imspsodni","spso2011","hclpso","olpso","glpso","apso","dmspso","mscso","emscso","turbo","rembo","ccdg2","shadeils","grace","qhop","mts","mos","mlshadespa","ccrdg3","snake","flood","cpo","wso","cso","lmmaes","vkdcmaes","rmes","mmes","lmcmaes","lracmaes","nlshadelbc","gahs","ude","atde", "arq","arq2","de","pso","ga","gd","aco","acor","sa","woa","mewoa","abc","gwo","rdex","rde","peao",
         "egco","gao","ppso","pde","pga","psioa","sioa","sao","psao","bho","tridentde",
-        "mlshaderl","jso","mjso","ea4eig","ude3","jde","sade","cmaes","clpso","tlbo","jaya","sca","fa","ba","hs","cs","so","gsa","alo","hho","mfo","mvo","sma","mpa","eo","wca","kh","hba", "nm","lbfgs","bfgs",
-        "cg","ncg","adam","mtsls1","sw","lbfgsb"
+        "mlshaderl","jso","mjso","ea4eig","ude3","jade","shade","lshade","jde","sade","cmaes","ipopcmaes","bipopcmaes","clpso","tlbo","jaya","sca","fa","ba","hs","cs","so","gsa","alo","hho","mfo","bbo","clonalg","ssa","ao","hgs","run","info","rime","gjo","bwo","ngo","dbo","golf","avoa","rsa","da","coa","direct","directl","chs","fbtde","mvo","sma","mpa","eo","wca","kh","hba", "nm","lbfgs","bfgs",
+        "cg","ncg","adam","mtsls1","sw","lbfgsb","hj","powell","rosen","cma11","bobyqa"
     };
 }
 

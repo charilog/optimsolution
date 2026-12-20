@@ -1,156 +1,84 @@
 #pragma once
+// ----------------------------------------------------------------------------
+// ALO - Ant Lion Optimizer
+//   S. Mirjalili, "The Ant Lion Optimizer", Advances in Engineering Software
+//   83 (2015) 80-98, doi:10.1016/j.advengsoft.2015.01.010.
+//
+//   Checked line by line against the author's MATLAB code (ALO.m,
+//   Random_walk_around_antlion.m, RouletteWheelSelection.m; MathWorks
+//   "Ant Lion Optimizer (ALO)" 1.0.0 -- the GUI toolbox package contains the
+//   same algorithm).
+//
+//   Iterations t = 2..T (the initial antlions count as iteration 1, T =
+//   max_evals / N). Each iteration, for every ant:
+//     antlion j chosen by roulette wheel on the weights 1/f (sorted antlions);
+//     R_A = random walk around antlion j, R_E = random walk around the elite;
+//     ant = (R_A(t) + R_E(t)) / 2                                   (Eq. 2.13)
+//   Random walk around a point A (Eq. 2.1, 2.7-2.11), per dimension:
+//     X = [0, cumsum(2 (rand > 0.5) - 1)] over T steps, a = min X, b = max X,
+//     value at iteration t:  c + (X_t - a)(d - c)/(b - a)
+//     with c = A + lb / I, d = A + ub / I and the shrinking ratio
+//     I = 10^w t/T, w = 2, 3, 4, 5, 6 when t > 0.1T, 0.5T, 0.75T, 0.9T, 0.95T
+//     (I = 1 before 0.1T).
+//   Ants are clipped and evaluated; antlions = best N of (antlions + ants);
+//   the elite is the best antlion found so far (kept in place 1).
+//
+//   [alo] variant = code (default): Random_walk_around_antlion.m --
+//   I = 1 + 10^w t/T, and the signs of lb/I and ub/I are flipped at random
+//   (one coin each per call): c = A +- lb/I, d = A +- ub/I.
+//   [alo] variant = paper: I and c, d exactly as written in the paper. With a
+//   box that is not symmetric about 0 (e.g. [-5, 10]) the window
+//   [A + lb/I, A + ub/I] is off-centre, so every walk drifts the same way
+//   (rotated Rosenbrock on [-5,10]^30: median 4.5e5 against 20 for the code
+//   variant). The code's random signs remove that drift, which is why the
+//   code variant is the default here, unlike the other methods.
+//   Common to both:
+//   * roulette = inverse (default): weights 1/f as in ALO.m, with MATLAB's
+//     IEEE behaviour (f = 0 -> Inf -> the first antlion; negative or NaN
+//     weights -> "no index" -> the first antlion). The paper does not define
+//     the weights; roulette = rank uses 1/rank, which is well defined for
+//     any sign of f.
+//   * The walks are exact (length T, read at step t - 1 as in RWs(t,:)),
+//     simulated 16 steps at a time with lookup tables (identical results to a
+//     step-by-step walk). Their cost grows with T: 2 N D T steps per iteration.
+//     walk_steps = L > 0 uses walks of L steps read at the same fraction
+//     (t-1)/T of their length -- an approximation (the min-max normalised walk
+//     has the same limit shape), for long runs; 0 = exact (default).
+//   * Population 40 as in the author's main.m.
+// ----------------------------------------------------------------------------
 #include "optimizer.h"
 #include <vector>
-#include <random>
-#include <limits>
-#include <numeric>
-#include <algorithm>
 #include <string>
-#include <cctype>
-#include <cmath>
+#include <cstdint>
 
 namespace optimsolution {
 
 class ALO : public Optimizer {
 public:
-    ALO() = default;
-    ~ALO() override = default;
-
     std::string methodShortName() const override { return "ALO"; }
-    std::string methodFullName()  const override { return "Ant Lion Optimizer"; }
+    std::string methodFullName()  const override { return "Ant Lion Optimizer (Mirjalili 2015)"; }
 
-    void setEndLocalFromGlobal(bool enable, const std::string& method) override {
-        end_local_refine_ = enable;
-        end_local_method_ = method;
-    }
+    void configure(const MethodConfig& mc) override;
 
-    void configure(const MethodConfig& mc) override {
-        // helpers
-        auto to_lower = [](std::string s){ for (auto &c: s) c = (char)std::tolower((unsigned char)c); return s; };
-        auto trim = [](std::string s){
-            size_t a = 0, b = s.size();
-            while (a < b && std::isspace((unsigned char)s[a])) ++a;
-            while (b > a && std::isspace((unsigned char)s[b-1])) --b;
-            return s.substr(a, b-a);
-        };
-        auto parse_bool = [&](std::string s, bool fb)->bool{
-            s = to_lower(trim(s));
-            if (s=="1"||s=="true"||s=="on"||s=="yes") return true;
-            if (s=="0"||s=="false"||s=="off"||s=="no") return false;
-            return fb;
-        };
-        auto parse_int = [&](std::string s, int fb)->int{
-            s = trim(s); if (s.empty()) return fb;
-            try{ size_t pos=0; long v=std::stol(s,&pos); if(pos==s.size()) return (int)v; }catch(...) {}
-            return fb;
-        };
-        auto parse_double = [&](std::string s, double fb)->double{
-            s = trim(s); if (s.empty()) return fb;
-            try{ size_t pos=0; double v=std::stod(s,&pos); if(pos==s.size() && std::isfinite(v)) return v; }catch(...) {}
-            return fb;
-        };
-
-        // RW length (for the normalized random walk)
-        int rw = mc.getInt("rw_len", mc.getInt("rw_length", rw_len_));
-        rw = parse_int(mc.getStr("rw_len", mc.getStr("rw_length", std::to_string(rw))), rw);
-        rw_len_ = std::max(5, std::min(200, rw));
-
-        // In-run local (aliases)
-        std::string lm = mc.getStr("local_method",
-                         mc.getStr("local.method",
-                         mc.getStr("inrun_local",
-                         local_method_)));
-        lm = to_lower(trim(lm));
-
-        double lr = mc.getDbl("local_rate",
-                      mc.getDbl("local.rate",
-                      mc.getDbl("inrun_rate",
-                      local_rate_)));
-        lr = parse_double(mc.getStr("local_rate",
-                   mc.getStr("local.rate",
-                   mc.getStr("inrun_rate", std::to_string(lr)))), lr);
-
-        if (lr < 0.0) lr = 0.0;
-        if (lr > 1.0) lr = 1.0;
-        if (lm == "none" || lm == "off" || lm == "0") {
-            local_method_.clear();
-            local_rate_ = 0.0;
-        } else {
-            local_method_ = lm;
-            local_rate_   = lr;
-        }
-
-        // Population override from [alo]
-        int p = -1;
-        p = mc.getInt("population",
-            mc.getInt("Population",
-            mc.getInt("pop",
-            mc.getInt("Pop", -1))));
-        if (p < 0) p = parse_int(mc.getStr("population", ""), -1);
-        if (p < 0) p = parse_int(mc.getStr("Population", ""), -1);
-        if (p < 0) p = parse_int(mc.getStr("pop", ""), -1);
-        if (p < 0) p = parse_int(mc.getStr("Pop", ""), -1);
-        if (p >= 4) {
-            pop_override_ = p;
-            this->setPopulation(pop_override_);
-        }
-
-        // Final local at end (aliases; also accepts typo end_local_refin)
-        int flg = mc.getInt("end_local_refine",
-                  mc.getInt("final_local",
-                  mc.getInt("final.local",
-                  end_local_refine_ ? 1 : 0)));
-        flg = mc.getInt("end_local_refin", flg);
-        std::string flg_s = mc.getStr("end_local_refine",
-                            mc.getStr("final_local",
-                            mc.getStr("final.local",
-                            mc.getStr("end_local_refin", std::string{}))));
-        bool fl_enable = parse_bool(flg_s, flg != 0);
-
-        std::string flm = mc.getStr("end_local_method",
-                          mc.getStr("final_local_method",
-                          mc.getStr("final.method",
-                          end_local_method_)));
-        flm = to_lower(trim(flm));
-
-        end_local_refine_ = fl_enable;
-        end_local_method_ = flm;
-
-        debug_alo_ = mc.getInt("debug_alo", debug_alo_);
-        debug_alo_ = parse_int(mc.getStr("debug_alo", std::to_string(debug_alo_)), debug_alo_);
-    }
-
+protected:
     void init() override;
     void one_iteration() override;
-    void end() override;
 
 private:
-    using Vec = std::vector<double>;
-    void ensureBounds(Vec& v);
-    inline double eval(const Vec& v){
-        double f = prob_->evaluate(v);
-        if (!std::isfinite(f)) f = 1e100;
-        return f;
-    }
+    double walkAt(long long k, long long steps, double c, double d);
+    void   walkAround(const Vec& A, long long t, Vec& out);
+    int    roulette();
 
-    // normalized random walk within [c,d], returns last position
-    Vec randomWalkNormalized(const Vec& c, const Vec& d);
-
-private:
-    std::vector<Vec>    X_;
-    std::vector<double> FX_;
-
-    std::string local_method_ = "lbfgs";
-    double      local_rate_   = 0.0;
-
-    bool        end_local_refine_ = false;
-    std::string end_local_method_;
-
-    int         debug_alo_ = 0;
-    int         pop_override_ = -1;
-
-    int         rw_len_ = 25;
-    long long   iter_ = 0;
+    std::vector<Vec>    AL_;      // antlions, sorted best first
+    std::vector<double> FAL_;
+    Vec    elite_;
+    double eliteF_ = 0.0;
+    long long T_ = 2, t_ = 1;
+    int    N_ = 40;
+    long long walkSteps_ = 0;
+    bool   code_ = false, rankRoulette_ = false;
+    std::string local_method_;
+    double      local_rate_ = 0.0;
 };
 
 } // namespace optimsolution

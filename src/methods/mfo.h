@@ -11,6 +11,20 @@
 
 namespace optimsolution {
 
+// Moth-Flame Optimization -- faithful to
+//   S. Mirjalili, "Moth-flame optimization algorithm: A novel nature-inspired
+//   heuristic paradigm", Knowledge-Based Systems 89 (2015) 228-249,
+//   doi:10.1016/j.knosys.2015.07.006, and the author's reference MATLAB code.
+//
+//   * spiral  S(M_i,F_j) = D_i * e^{b t} * cos(2 pi t) + F_j,  D_i = |F_j - M_i|  (eq. 3.12-3.13)
+//   * t ~ U[r, 1], r decreasing linearly from -1 to -2                            (Sec. 3.1)
+//   * flame_no = round(N - l (N-1)/T)                                            (eq. 3.14)
+//   * flames = best N of (previous flames U current moths) every iteration
+//   * moths always take their new position (no greedy selection, no elitism)
+//
+// The in-run / end-of-run local search hooks are framework extensions that are
+// NOT part of the paper; they are off by default (local_rate = 0). In-run local
+// search is applied to the flame memory so the moth dynamics stay as published.
 class MFO : public Optimizer {
 public:
     MFO() = default;
@@ -134,8 +148,14 @@ private:
     }
 
 private:
+    // Moths (current positions, always replaced: no greedy selection).
     std::vector<Vec>    X_;
     std::vector<double> FX_;
+    // Flames: the N best solutions found so far, sorted (memory, eq. 3.14 / Fig. 7).
+    std::vector<Vec>    flames_;
+    std::vector<double> FF_;
+    // Number of iterations T of the run, derived from the evaluation budget.
+    long long           T_ = 1;
 
     std::string local_method_ = "lbfgs";
     double      local_rate_   = 0.0;

@@ -17,6 +17,30 @@
 #include <mutex>
 #include <set>
 #include <cstdio>
+#include <climits>
+#include <new>
+
+// Powell's BOBYQA (C translation by E. Thiebaut; licences and provenance in
+// src/third_party/bobyqa/README.md). Its header defines the macros REAL,
+// INTEGER and LOGICAL; they are removed right away so that they cannot clash
+// with anything in this file: below, REAL is double and INTEGER is long.
+#include "third_party/bobyqa/bobyqa.h"
+#undef REAL
+#undef INTEGER
+#undef LOGICAL
+
+namespace optimsolution { namespace bobyqa_detail {
+struct Callback { double (*fn)(void* self, long n, const double* u); void* self; };
+} }
+// C-linkage trampoline handed to bobyqa(); the C++ objective behind it never
+// lets an exception escape into the C code (see localBOBYQA()).
+extern "C" {
+static double optimsolution_bobyqa_cb(const long n, const double* u, void* data)
+{
+    auto* c = static_cast<optimsolution::bobyqa_detail::Callback*>(data);
+    return c->fn(c->self, n, u);
+}
+}
 
 namespace optimsolution {
 
@@ -1430,6 +1454,621 @@ std::pair<Vec, double> localLBFGSB(Problem* prob, std::mt19937_64& /*rng*/, cons
     return { r.x, r.f };
 }
 
+// =====================================================================
+//  Derivative-free local searches (classical direct-search methods)
+//  ---------------------------------------------------------------------
+//  hj     : Hooke & Jeeves (1961) pattern search
+//  powell : Powell (1964) conjugate directions, Brent (1973) line search
+//  rosen  : Rosenbrock (1960) rotating coordinates, Gram-Schmidt rotation
+//  cma11  : (1+1)-CMA-ES, Igel, Suttorp & Hansen (GECCO 2006)
+//  Common conventions (same as mtsls1 / sw / lbfgsb above):
+//    * no prob->gradient() call;
+//    * every trial point is projected onto the box, a trial that the
+//      projection does not move is not evaluated, and the returned point is
+//      inside the box and is the best point evaluated;
+//    * [section] max_evals (per call, 0 = only the run cap) and the run cap
+//      maxEvalsCap are honoured before EVERY evaluation (EvalGate);
+//    * step sizes and tolerances are fractions of the box width, so the
+//      same defaults work on [-1,1] and on [-1000,1000].
+// =====================================================================
+namespace {
+
+// Evaluate with the gate; +inf when the budget is exhausted or f is not finite.
+struct DFEval {
+    Problem* prob; EvalGate* gate;
+    bool ok() { return gate->ok(); }
+    double operator()(Vec& v) {
+        project_to_bounds(v, prob);
+        if (!gate->ok()) return std::numeric_limits<double>::infinity();
+        const double r = prob->evaluate(v);
+        return std::isfinite(r) ? r : std::numeric_limits<double>::infinity();
+    }
+};
+
+inline double meanBoxWidth(const Problem* prob, int D) {
+    double w = 0.0;
+    for (int j = 0; j < D; ++j) w += boxWidth(prob, (size_t)j, 1.0);
+    return (D > 0) ? w / D : 1.0;
+}
+
+// Feasible interval [tlo, thi] of t such that x + t*u stays in the box.
+inline void feasibleInterval(const Vec& x, const Vec& u, const Problem* prob, double& tlo, double& thi) {
+    tlo = -std::numeric_limits<double>::infinity();
+    thi =  std::numeric_limits<double>::infinity();
+    const Vec& L = prob->lb(); const Vec& U = prob->ub();
+    for (size_t j = 0; j < x.size(); ++j) {
+        if (u[j] == 0.0) continue;
+        double a = (L[j] - x[j]) / u[j], b = (U[j] - x[j]) / u[j];
+        if (a > b) std::swap(a, b);
+        if (std::isfinite(a)) tlo = std::max(tlo, a);
+        if (std::isfinite(b)) thi = std::min(thi, b);
+    }
+    if (tlo > 0.0) tlo = 0.0;   // x itself is feasible (it was projected)
+    if (thi < 0.0) thi = 0.0;
+}
+
+inline bool sameVec(const Vec& a, const Vec& b) {
+    for (size_t j = 0; j < a.size(); ++j) if (a[j] != b[j]) return false;
+    return true;
+}
+
+} // namespace
+
+// ----- Hooke & Jeeves (1961) pattern search -----
+//  Exploratory move: for each coordinate try +delta_j, then -delta_j, keep
+//  the first improvement. Pattern move: p = x_new + (x_new - x_old), then an
+//  exploratory move around p; accepted only if it beats the base point.
+//  No improvement around the base: delta *= rho. Stop when every
+//  delta_j < tol * width_j.
+std::pair<Vec, double> localHookeJeeves(Problem* prob, std::mt19937_64& /*rng*/, const Vec& x0,
+                                        const std::string& section, int maxItersOverride,
+                                        long long maxEvalsCap)
+{
+    auto kv = loadKV(section);
+    const int    MAX_ITERS = (maxItersOverride > 0) ? maxItersOverride : getInt(kv, "max_iters", 0);
+    const long long OWN    = (long long)getDouble(kv, "max_evals", 25000);
+    double step = getDouble(kv, "step", 0.1);   // initial delta, fraction of the box width
+    double rho  = getDouble(kv, "rho", 0.5);    // step reduction factor
+    double tol  = getDouble(kv, "tol", 1e-10);  // final delta, fraction of the box width
+    if (!(step > 0.0)) step = 0.1;
+    if (!(rho > 0.0 && rho < 1.0)) rho = 0.5;
+    if (!(tol > 0.0)) tol = 1e-10;
+
+    const int D = (int)x0.size();
+    EvalGate gate{prob, prob->calls(), OWN, maxEvalsCap};
+    DFEval F{prob, &gate};
+    Vec base = x0; project_to_bounds(base, prob);
+    if (!gate.ok()) return { base, std::numeric_limits<double>::infinity() };
+    double fbase = F(base);
+
+    Vec delta(D), width(D);
+    for (int j = 0; j < D; ++j) { width[j] = boxWidth(prob, j, 1.0); delta[j] = step * width[j]; }
+
+    // Exploratory move around y (fy known); modifies y/fy in place.
+    auto explore = [&](Vec& y, double& fy) {
+        for (int j = 0; j < D; ++j) {
+            if (!gate.ok()) return;
+            const double old = y[j];
+            for (int s = 0; s < 2; ++s) {
+                y[j] = old + (s == 0 ? delta[j] : -delta[j]);
+                project_to_bounds(y, prob);
+                if (y[j] == old) continue;            // blocked by the bound
+                const double ft = F(y);
+                if (ft < fy) { fy = ft; goto next_coord; }
+            }
+            y[j] = old;
+        next_coord:;
+        }
+    };
+
+    for (int it = 0; (MAX_ITERS <= 0 || it < MAX_ITERS) && gate.ok(); ++it) {
+        Vec y = base; double fy = fbase;
+        explore(y, fy);
+        if (fy < fbase) {
+            // pattern moves while they keep succeeding
+            while (gate.ok()) {
+                Vec prev = base;
+                base = y; fbase = fy;
+                Vec p(D);
+                for (int j = 0; j < D; ++j) p[j] = 2.0 * base[j] - prev[j];
+                project_to_bounds(p, prob);
+                if (sameVec(p, base)) break;
+                double fp = F(p);
+                explore(p, fp);
+                if (fp < fbase) { y = p; fy = fp; } else break;
+            }
+        } else {
+            bool small = true;
+            for (int j = 0; j < D; ++j) { delta[j] *= rho; if (delta[j] >= tol * width[j]) small = false; }
+            if (small) break;
+        }
+    }
+    return { base, fbase };
+}
+
+// ----- Powell (1964) conjugate directions with Brent line search -----
+//  Direction set initialised to the coordinate axes (unit vectors). Each
+//  iteration minimises along every direction, then along d = x - x_start;
+//  the direction of largest decrease is replaced by d unless Powell's test
+//  (Numerical Recipes, sec. 10.7) says that would make the set degenerate.
+//  The line search brackets the minimum from x with an adaptive step
+//  (golden expansion, clipped to the feasible segment of the box) and then
+//  runs Brent's parabolic/golden minimiser inside the bracket.
+std::pair<Vec, double> localPowell(Problem* prob, std::mt19937_64& /*rng*/, const Vec& x0,
+                                   const std::string& section, int maxItersOverride,
+                                   long long maxEvalsCap)
+{
+    auto kv = loadKV(section);
+    const int    MAX_ITERS = (maxItersOverride > 0) ? maxItersOverride : getInt(kv, "max_iters", 0);
+    const long long OWN    = (long long)getDouble(kv, "max_evals", 25000);
+    double step     = getDouble(kv, "step", 0.1);     // first bracketing step, fraction of mean box width
+    double ftol     = getDouble(kv, "ftol", 1e-12);   // relative decrease per iteration to go on
+    double xtol     = getDouble(kv, "xtol", 1e-10);   // line-search tolerance, fraction of mean box width
+    int    line_max = getInt   (kv, "line_evals", 60);// evaluations per line search
+    if (!(step > 0.0)) step = 0.1;
+    if (!(ftol >= 0.0)) ftol = 1e-12;
+    if (!(xtol > 0.0)) xtol = 1e-10;
+    if (line_max < 5) line_max = 60;
+
+    const int D = (int)x0.size();
+    EvalGate gate{prob, prob->calls(), OWN, maxEvalsCap};
+    DFEval F{prob, &gate};
+    Vec x = x0; project_to_bounds(x, prob);
+    if (!gate.ok()) return { x, std::numeric_limits<double>::infinity() };
+    double fx = F(x);
+
+    const double W = meanBoxWidth(prob, D);
+    const double tolAbs = xtol * W;
+    std::vector<Vec> dirs(D, Vec(D, 0.0));
+    Vec hstep(D, step * W);                    // per-direction bracketing step
+    for (int i = 0; i < D; ++i) dirs[i][i] = 1.0;
+
+    const double GOLD = 1.618033988749895, CGOLD = 0.3819660112501051;
+
+    // Minimise f(x + t u) over t (u has unit length); updates x, fx and the
+    // direction's first step h; returns t* (0 if no improvement).
+    auto lineMin = [&](const Vec& u, double& h) -> double {
+        double tlo, thi; feasibleInterval(x, u, prob, tlo, thi);
+        if (thi - tlo <= tolAbs) return 0.0;
+        int used = 0;
+        auto f1 = [&](double t) -> double {
+            Vec y(D); for (int j = 0; j < D; ++j) y[j] = x[j] + t * u[j];
+            ++used; return F(y);
+        };
+        double tbest = 0.0, fbest = fx;
+        auto note = [&](double t, double ft) { if (ft < fbest) { fbest = ft; tbest = t; } };
+
+        // Brent (1973) minimiser on [lo, hi] starting from the known point (xb, fxb).
+        auto brent = [&](double lo, double hi, double xb, double fxb) {
+            double w = xb, v = xb, fw = fxb, fv = fxb, d = 0.0, e = 0.0;
+            while (used < line_max && gate.ok()) {
+                const double xm = 0.5 * (lo + hi);
+                const double tol1 = tolAbs + 1e-10 * std::fabs(xb), tol2 = 2.0 * tol1;
+                if (std::fabs(xb - xm) <= tol2 - 0.5 * (hi - lo)) break;
+                bool golden = true;
+                if (std::fabs(e) > tol1) {                       // try a parabolic step
+                    double r = (xb - w) * (fxb - fv), q = (xb - v) * (fxb - fw);
+                    double p = (xb - v) * q - (xb - w) * r;
+                    q = 2.0 * (q - r); if (q > 0.0) p = -p; q = std::fabs(q);
+                    const double etemp = e;
+                    if (!(std::fabs(p) >= std::fabs(0.5 * q * etemp) || p <= q * (lo - xb) || p >= q * (hi - xb))) {
+                        e = d; d = p / q; golden = false;
+                        const double uu = xb + d;
+                        if (uu - lo < tol2 || hi - uu < tol2) d = (xm - xb >= 0.0 ? tol1 : -tol1);
+                    }
+                }
+                if (golden) { e = (xb >= xm) ? lo - xb : hi - xb; d = CGOLD * e; }
+                const double uu = (std::fabs(d) >= tol1) ? xb + d : xb + (d >= 0.0 ? tol1 : -tol1);
+                const double fu = f1(uu);
+                note(uu, fu);
+                if (fu <= fxb) {
+                    if (uu >= xb) lo = xb; else hi = xb;
+                    v = w; fv = fw; w = xb; fw = fxb; xb = uu; fxb = fu;
+                } else {
+                    if (uu < xb) lo = uu; else hi = uu;
+                    if (fu <= fw || w == xb)                 { v = w; fv = fw; w = uu; fw = fu; }
+                    else if (fu <= fv || v == xb || v == w)  { v = uu; fv = fu; }
+                }
+            }
+        };
+
+        const double hh = std::min(std::max(h, tolAbs), 0.5 * (thi - tlo));
+        double a = 0.0, fa = fx;
+        double b = std::min(hh, thi);
+        if (b <= 0.0) b = std::max(-hh, tlo);
+        double fb = f1(b); note(b, fb);
+        bool bracketed = false;
+        if (fb >= fa) {                                   // uphill: look on the other side
+            const double b2 = (b > 0.0) ? std::max(-hh, tlo) : std::min(hh, thi);
+            if (b2 == 0.0) {                              // other side blocked by the box
+                brent(std::min(0.0, b), std::max(0.0, b), 0.0, fx);
+                bracketed = true;
+            } else {
+                const double fb2 = f1(b2); note(b2, fb2);
+                if (fb2 >= fa) {                          // (b2, 0, b) brackets a minimum
+                    brent(std::min(b, b2), std::max(b, b2), 0.0, fx);
+                    bracketed = true;
+                } else { b = b2; fb = fb2; }
+            }
+        }
+        if (!bracketed) {                                 // f(b) < f(a): golden expansion
+            double c = std::min(std::max(b + GOLD * (b - a), tlo), thi);
+            double fc = (c == b) ? fb : f1(c);
+            note(c, fc);
+            while (fc < fb && c != tlo && c != thi && used < line_max && gate.ok()) {
+                a = b; fa = fb; b = c; fb = fc;
+                c = std::min(std::max(b + GOLD * (b - a), tlo), thi);
+                fc = f1(c); note(c, fc);
+            }
+            if (fc >= fb) brent(std::min(a, c), std::max(a, c), b, fb);
+            // else: the minimum along u lies on the boundary of the box (c)
+        }
+        if (fbest < fx) {
+            for (int j = 0; j < D; ++j) x[j] += tbest * u[j];
+            project_to_bounds(x, prob);
+            fx = fbest;
+            h = std::max(std::fabs(tbest), tolAbs);       // next first step ~ last move along u
+            return tbest;
+        }
+        h = std::max(0.5 * h, tolAbs);
+        return 0.0;
+    };
+
+    for (int it = 0; (MAX_ITERS <= 0 || it < MAX_ITERS) && gate.ok(); ++it) {
+        const Vec xs = x; const double fs = fx;
+        double big = 0.0; int ibig = -1;
+        for (int i = 0; i < D && gate.ok(); ++i) {
+            const double fb = fx;
+            lineMin(dirs[i], hstep[i]);
+            if (fb - fx > big) { big = fb - fx; ibig = i; }
+        }
+        if (!gate.ok()) break;
+        // stop: relative decrease below ftol (NR test)
+        if (2.0 * (fs - fx) <= ftol * (std::fabs(fs) + std::fabs(fx)) + 1e-300) break;
+
+        Vec d(D); double nd = 0.0;
+        for (int j = 0; j < D; ++j) { d[j] = x[j] - xs[j]; nd += d[j] * d[j]; }
+        nd = std::sqrt(nd);
+        if (nd <= tolAbs || ibig < 0) continue;
+        Vec xe(D);
+        for (int j = 0; j < D; ++j) xe[j] = 2.0 * x[j] - xs[j];
+        project_to_bounds(xe, prob);
+        const double fe = F(xe);
+        if (fe < fs) {
+            const double t = 2.0 * (fs - 2.0 * fx + fe) * (fs - fx - big) * (fs - fx - big) - big * (fs - fe) * (fs - fe);
+            if (t < 0.0) {
+                for (int j = 0; j < D; ++j) d[j] /= nd;
+                double hd = nd;
+                lineMin(d, hd);
+                dirs[ibig] = dirs[D - 1]; hstep[ibig] = hstep[D - 1];
+                dirs[D - 1] = d;          hstep[D - 1] = hd;
+            }
+        }
+        if (fe < fx) { x = xe; fx = fe; }   // keep the best point evaluated
+    }
+    return { x, fx };
+}
+
+// ----- Rosenbrock (1960) method of rotating coordinates -----
+//  Orthonormal directions d_i (axes at the start), steps s_i. Sweep: try
+//  x + s_i d_i; success -> accept, lambda_i += s_i, s_i *= alpha;
+//  failure -> s_i *= -beta. When every direction has had at least one
+//  success and one failure, the directions are rotated: A_i = sum_{j>=i}
+//  lambda_j d_j, orthonormalised by Gram-Schmidt (A_i first, so the new
+//  d_1 points along the total progress). Steps keep their magnitude.
+//  Stop when every |s_i| < tol * mean box width.
+std::pair<Vec, double> localRosenbrock(Problem* prob, std::mt19937_64& /*rng*/, const Vec& x0,
+                                       const std::string& section, int maxItersOverride,
+                                       long long maxEvalsCap)
+{
+    auto kv = loadKV(section);
+    const int    MAX_ITERS = (maxItersOverride > 0) ? maxItersOverride : getInt(kv, "max_iters", 0);
+    const long long OWN    = (long long)getDouble(kv, "max_evals", 25000);
+    double step  = getDouble(kv, "step", 0.1);    // initial step, fraction of mean box width
+    double alpha = getDouble(kv, "alpha", 3.0);   // expansion (Rosenbrock 1960: 3)
+    double beta  = getDouble(kv, "beta", 0.5);    // contraction (Rosenbrock 1960: 0.5)
+    double tol   = getDouble(kv, "tol", 1e-10);   // final step, fraction of mean box width
+    if (!(step > 0.0)) step = 0.1;
+    if (!(alpha > 1.0)) alpha = 3.0;
+    if (!(beta > 0.0 && beta < 1.0)) beta = 0.5;
+    if (!(tol > 0.0)) tol = 1e-10;
+
+    const int D = (int)x0.size();
+    EvalGate gate{prob, prob->calls(), OWN, maxEvalsCap};
+    DFEval F{prob, &gate};
+    Vec x = x0; project_to_bounds(x, prob);
+    if (!gate.ok()) return { x, std::numeric_limits<double>::infinity() };
+    double fx = F(x);
+
+    const double W = meanBoxWidth(prob, D);
+    std::vector<Vec> dirs(D, Vec(D, 0.0));
+    for (int i = 0; i < D; ++i) dirs[i][i] = 1.0;
+    Vec s(D, step * W), lam(D, 0.0);
+    std::vector<char> succ(D, 0), fail(D, 0);
+    Vec y(D);
+
+    for (int it = 0; (MAX_ITERS <= 0 || it < MAX_ITERS) && gate.ok(); ++it) {
+        for (int i = 0; i < D && gate.ok(); ++i) {
+            for (int j = 0; j < D; ++j) y[j] = x[j] + s[i] * dirs[i][j];
+            project_to_bounds(y, prob);
+            double fy = sameVec(y, x) ? std::numeric_limits<double>::infinity() : F(y);
+            if (fy < fx) { x = y; fx = fy; lam[i] += s[i]; s[i] *= alpha; succ[i] = 1; }
+            else         { s[i] *= -beta; fail[i] = 1; }
+        }
+        bool rotate = true;
+        for (int i = 0; i < D; ++i) if (!succ[i] || !fail[i]) { rotate = false; break; }
+        if (rotate) {
+            // A_i = sum_{j>=i} lambda_j d_j, then Gram-Schmidt
+            std::vector<Vec> A(D, Vec(D, 0.0));
+            for (int i = D - 1; i >= 0; --i)
+                for (int k = 0; k < D; ++k)
+                    A[i][k] = (i + 1 < D ? A[i + 1][k] : 0.0) + lam[i] * dirs[i][k];
+            std::vector<Vec> nd(D);
+            bool okRot = true;
+            for (int i = 0; i < D && okRot; ++i) {
+                Vec b = A[i];
+                for (int m = 0; m < i; ++m) { const double pr = dot(b, nd[m]); for (int k = 0; k < D; ++k) b[k] -= pr * nd[m][k]; }
+                double nb = l2norm(b);
+                if (!(nb > 1e-12 * (l2norm(A[i]) + 1e-300))) {
+                    // degenerate (lambda_i ~ 0): fall back to the old direction, re-orthogonalised
+                    b = dirs[i];
+                    for (int m = 0; m < i; ++m) { const double pr = dot(b, nd[m]); for (int k = 0; k < D; ++k) b[k] -= pr * nd[m][k]; }
+                    nb = l2norm(b);
+                    if (!(nb > 1e-12)) { okRot = false; break; }
+                }
+                for (int k = 0; k < D; ++k) b[k] /= nb;
+                nd[i] = std::move(b);
+            }
+            if (okRot) dirs.swap(nd);
+            for (int i = 0; i < D; ++i) { s[i] = std::fabs(s[i]); lam[i] = 0.0; succ[i] = fail[i] = 0; }
+        }
+        double smax = 0.0;
+        for (int i = 0; i < D; ++i) smax = std::max(smax, std::fabs(s[i]));
+        if (smax < tol * W) break;
+    }
+    return { x, fx };
+}
+
+// ----- (1+1)-CMA-ES, Igel, Suttorp & Hansen (GECCO 2006) -----
+//  y = x + sigma * A z, z ~ N(0,I), C = A A^T. Success rule step size
+//  control (p_succ, target 2/11), Cholesky rank-one update of A and of
+//  A^{-1} (both O(D^2), no decomposition). Constants of the paper:
+//  d = 1 + D/2, p_target = 2/11, c_p = 1/12, c_c = 2/(D+2),
+//  c_cov = 2/(D^2+6), p_thresh = 0.44. Trial points are projected onto the
+//  box and the ACTUAL step (y - x)/sigma is used in the update.
+//  Stop when sigma * max_i ||A_i.|| < tol * mean box width.
+namespace {
+// C' = alpha*C + beta*v v^T on the Cholesky-like factor A (C = A A^T) and its inverse.
+void cma11RankOne(std::vector<Vec>& A, std::vector<Vec>& Ai, const Vec& v, double alpha, double beta)
+{
+    const size_t n = v.size();
+    const double sa = std::sqrt(alpha);
+    Vec w(n, 0.0);
+    for (size_t i = 0; i < n; ++i) for (size_t k = 0; k < n; ++k) w[i] += Ai[i][k] * v[k];
+    const double w2 = dot(w, w);
+    if (!(w2 > 0.0) || !std::isfinite(w2)) {
+        for (size_t i = 0; i < n; ++i) for (size_t k = 0; k < n; ++k) { A[i][k] *= sa; Ai[i][k] /= sa; }
+        return;
+    }
+    const double r  = std::sqrt(1.0 + (beta / alpha) * w2);
+    const double ca = sa / w2 * (r - 1.0);              // A'  = sa A + ca v w^T
+    const double ci = 1.0 / (sa * w2) * (1.0 - 1.0 / r); // Ai' = Ai/sa - ci w (w^T Ai)
+    Vec wA(n, 0.0);                                      // w^T Ai
+    for (size_t i = 0; i < n; ++i) for (size_t k = 0; k < n; ++k) wA[k] += w[i] * Ai[i][k];
+    for (size_t i = 0; i < n; ++i)
+        for (size_t k = 0; k < n; ++k) {
+            A[i][k]  = sa * A[i][k] + ca * v[i] * w[k];
+            Ai[i][k] = Ai[i][k] / sa - ci * w[i] * wA[k];
+        }
+}
+} // namespace
+
+std::pair<Vec, double> localCMA11(Problem* prob, std::mt19937_64& rng, const Vec& x0,
+                                  const std::string& section, int maxItersOverride,
+                                  long long maxEvalsCap)
+{
+    auto kv = loadKV(section);
+    const int    MAX_ITERS = (maxItersOverride > 0) ? maxItersOverride : getInt(kv, "max_iters", 0);
+    const long long OWN    = (long long)getDouble(kv, "max_evals", 25000);
+    double sigma0 = getDouble(kv, "sigma", 0.1);   // initial sigma, fraction of mean box width
+    double tol    = getDouble(kv, "tol", 1e-12);   // final sigma*||A||, fraction of mean box width
+    if (!(sigma0 > 0.0)) sigma0 = 0.1;
+    if (!(tol > 0.0)) tol = 1e-12;
+
+    const int D = (int)x0.size();
+    EvalGate gate{prob, prob->calls(), OWN, maxEvalsCap};
+    DFEval F{prob, &gate};
+    Vec x = x0; project_to_bounds(x, prob);
+    if (!gate.ok()) return { x, std::numeric_limits<double>::infinity() };
+    double fx = F(x);
+    if (D <= 0) return { x, fx };
+
+    const double n        = (double)D;
+    const double dd       = 1.0 + n / 2.0;
+    const double p_target = 2.0 / 11.0;
+    const double c_p      = 1.0 / 12.0;
+    const double c_c      = 2.0 / (n + 2.0);
+    const double c_cov    = 2.0 / (n * n + 6.0);
+    const double p_thresh = 0.44;
+    const double W        = meanBoxWidth(prob, D);
+
+    double sigma = sigma0 * W, p_succ = p_target;
+    std::vector<Vec> A(D, Vec(D, 0.0)), Ai(D, Vec(D, 0.0));
+    for (int i = 0; i < D; ++i) { A[i][i] = 1.0; Ai[i][i] = 1.0; }
+    Vec pc(D, 0.0), z(D), Az(D), y(D);
+    std::normal_distribution<double> N01(0.0, 1.0);
+
+    for (int it = 0; (MAX_ITERS <= 0 || it < MAX_ITERS) && gate.ok(); ++it) {
+        for (int i = 0; i < D; ++i) z[i] = N01(rng);
+        for (int i = 0; i < D; ++i) { double s = 0.0; for (int k = 0; k < D; ++k) s += A[i][k] * z[k]; Az[i] = s; y[i] = x[i] + sigma * s; }
+        project_to_bounds(y, prob);
+        if (sameVec(y, x)) { sigma *= 0.5; continue; }
+        const double fy = F(y);
+        if (!gate.ok() && !std::isfinite(fy)) break;
+        const bool success = (fy <= fx);
+        p_succ = (1.0 - c_p) * p_succ + c_p * (success ? 1.0 : 0.0);
+        if (success) {
+            for (int i = 0; i < D; ++i) Az[i] = (y[i] - x[i]) / sigma;   // actual (projected) step
+            x = y; fx = fy;
+            double alpha, beta = c_cov;
+            if (p_succ < p_thresh) {
+                const double cn = std::sqrt(c_c * (2.0 - c_c));
+                for (int i = 0; i < D; ++i) pc[i] = (1.0 - c_c) * pc[i] + cn * Az[i];
+                alpha = 1.0 - c_cov;
+            } else {
+                for (int i = 0; i < D; ++i) pc[i] = (1.0 - c_c) * pc[i];
+                alpha = 1.0 - c_cov + c_cov * c_c * (2.0 - c_c);
+            }
+            cma11RankOne(A, Ai, pc, alpha, beta);
+        }
+        sigma *= std::exp((p_succ - p_target) / (dd * (1.0 - p_target)));
+        if (!std::isfinite(sigma) || sigma <= 0.0) break;
+        if ((it & 15) == 15) {
+            double amax = 0.0;
+            for (int i = 0; i < D; ++i) amax = std::max(amax, l2norm(A[i]));
+            if (sigma * amax < tol * W) break;
+            if (sigma * amax > 10.0 * W) sigma = 0.3 * W / amax;   // keep the search box-scaled
+        }
+    }
+    return { x, fx };
+}
+
+
+// ----- BOBYQA, Powell (2009) -----
+//  Trust-region method on quadratic interpolation models built from NPT
+//  points (default 2n+1), bound constraints handled natively. The algorithm
+//  is Powell's own code (src/third_party/bobyqa, unchanged); this wrapper
+//    * scales every variable with a finite box to u = (x - lb)/(ub - lb) in
+//      [0,1], so rhobeg / rhoend are fractions of the box width and the
+//      model is not damaged by very different variable ranges (Powell's
+//      advice); variables with lb == ub are held fixed and left out;
+//      variables with an infinite bound are passed unscaled;
+//    * sets MAXFUN to the evaluations left (own [bobyqa] max_evals, the run
+//      cap, and maxItersOverride, which counts evaluations here) and also
+//      gates every evaluation;
+//    * replaces a non-finite f (or an evaluation refused by the budget) by a
+//      large finite value above the worst f seen, because a NaN/inf would
+//      corrupt the interpolation model;
+//    * catches every exception inside the callback (none may cross the C code);
+//    * returns the best point actually evaluated;
+//    * falls back to Powell's line-search method (localPowell, same cap)
+//      when fewer than 2 variables are free (BOBYQA needs n >= 2) or the
+//      work space, (NPT+5)(NPT+n) + 3n(n+5)/2 doubles, is too large for a
+//      `long` index or cannot be allocated.
+//  BOBYQA assumes a smooth f: penalties, plateaus or regions where f is
+//  undefined (NaN) damage its quadratic model, and it may then stop early.
+std::pair<Vec, double> localBOBYQA(Problem* prob, std::mt19937_64& rng, const Vec& x0,
+                                   const std::string& section, int maxItersOverride,
+                                   long long maxEvalsCap)
+{
+    auto kv = loadKV(section);
+    const long long OWN = (long long)getDouble(kv, "max_evals", 25000);
+    double rhobeg = getDouble(kv, "rhobeg", 0.1);   // initial trust radius, fraction of the box width
+    double rhoend = getDouble(kv, "rhoend", 1e-9);  // final trust radius, fraction of the box width
+    int    nptCfg = getInt   (kv, "npt", 0);        // interpolation points (0 = 2n+1, Powell's advice)
+    if (!(rhobeg > 0.0 && rhobeg <= 0.5)) {
+        warnBadParam(section, "rhobeg", numStr(rhobeg), numStr(0.1));
+        rhobeg = 0.1;
+    }
+    if (!(rhoend > 0.0 && rhoend <= rhobeg)) {
+        warnBadParam(section, "rhoend", numStr(rhoend), numStr(std::min(1e-9, rhobeg)));
+        rhoend = std::min(1e-9, rhobeg);
+    }
+
+    const int D = (int)x0.size();
+    const long long start = prob->calls();
+    EvalGate gate{prob, start, OWN, maxEvalsCap};
+    Vec x = x0; project_to_bounds(x, prob);
+    if (!gate.ok()) return { x, std::numeric_limits<double>::infinity() };
+
+    // Cap for a fallback search: the tighter of the run cap and our own budget.
+    long long fbCap = maxEvalsCap;
+    if (OWN > 0) fbCap = (fbCap > 0) ? std::min(fbCap, start + OWN) : start + OWN;
+
+    // ---- variables and scaling ----
+    const Vec& L = prob->lb();
+    const Vec& U = prob->ub();
+    std::vector<int> fr; Vec off, sc, ul, uu, u;
+    for (int j = 0; j < D; ++j) {
+        const double lo = L[j], hi = U[j];
+        if (std::isfinite(lo) && std::isfinite(hi)) {
+            if (!(hi > lo)) continue;                        // fixed variable
+            fr.push_back(j); off.push_back(lo); sc.push_back(hi - lo);
+            ul.push_back(0.0); uu.push_back(1.0);
+            u.push_back(std::min(1.0, std::max(0.0, (x[j] - lo) / (hi - lo))));
+        } else {
+            fr.push_back(j); off.push_back(0.0); sc.push_back(1.0);
+            ul.push_back(std::isfinite(lo) ? lo : -1e30);
+            uu.push_back(std::isfinite(hi) ? hi :  1e30);
+            u.push_back(x[j]);
+        }
+    }
+    const long n = (long)fr.size();
+    if (n < 2) return localPowell(prob, rng, x, "powell", maxItersOverride, fbCap);
+
+    const long nptMax = (n + 1) * (n + 2) / 2;
+    long npt = (nptCfg > 0) ? (long)nptCfg : 2 * n + 1;
+    if (npt < n + 2 || npt > nptMax) {
+        if (nptCfg > 0) warnBadParam(section, "npt", std::to_string(nptCfg), "2n+1");
+        npt = std::min(2 * n + 1, nptMax);
+    }
+
+    // ---- evaluations BOBYQA may spend ----
+    long long rem = LLONG_MAX;
+    if (OWN > 0)            rem = std::min(rem, OWN - (prob->calls() - start));
+    if (maxEvalsCap > 0)    rem = std::min(rem, maxEvalsCap - prob->calls());
+    if (maxItersOverride > 0) rem = std::min(rem, (long long)maxItersOverride);
+    if (rem < 1) return { x, std::numeric_limits<double>::infinity() };
+    const long maxfun = (long)std::min<long long>(rem, LONG_MAX);
+
+    // Work space, computed in 64 bits: BOBYQA indexes it with `long`, which
+    // is 32 bits on Windows, so a work space beyond LONG_MAX (D in the tens
+    // of thousands) is not handed to it.
+    const long long wlen = ((long long)npt + 5) * ((long long)npt + n) + 3LL * n * (n + 5) / 2;
+    if (wlen <= 0 || wlen > (long long)LONG_MAX)
+        return localPowell(prob, rng, x, "powell", maxItersOverride, fbCap);
+    std::vector<double> w;
+    try {
+        w.assign((size_t)wlen, 0.0);
+    } catch (const std::bad_alloc&) {
+        return localPowell(prob, rng, x, "powell", maxItersOverride, fbCap);
+    }
+
+    // ---- objective in the scaled variables ----
+    struct Ctx {
+        Problem* prob; EvalGate* gate;
+        const std::vector<int>* fr; const Vec* off; const Vec* sc;
+        Vec xf; Vec bestX; double bestF; double worst; bool anyFinite;
+        double penalty() const { return anyFinite ? worst + 1e3 * (std::fabs(worst) + 1.0) : 1e30; }
+    } ctx{prob, &gate, &fr, &off, &sc, x, x, std::numeric_limits<double>::infinity(), 0.0, false};
+
+    auto fn = [](void* self, long nn, const double* uv) -> double {
+        Ctx& c = *static_cast<Ctx*>(self);
+        try {
+            for (long k = 0; k < nn; ++k) {
+                const int j = (*c.fr)[(size_t)k];
+                c.xf[j] = (*c.off)[(size_t)k] + (*c.sc)[(size_t)k] * uv[k];
+            }
+            project_to_bounds(c.xf, c.prob);
+            if (!c.gate->ok()) return c.penalty();
+            const double f = c.prob->evaluate(c.xf);
+            if (!std::isfinite(f)) return c.penalty();
+            if (f < c.bestF) { c.bestF = f; c.bestX = c.xf; }
+            if (!c.anyFinite || f > c.worst) { c.worst = f; c.anyFinite = true; }
+            return f;
+        } catch (...) {
+            return c.penalty();
+        }
+    };
+    bobyqa_detail::Callback cb{ fn, &ctx };
+
+    (void)bobyqa(n, npt, optimsolution_bobyqa_cb, &cb, u.data(), ul.data(), uu.data(),
+                 rhobeg, rhoend, 0 /*iprint*/, maxfun, w.data());
+
+    if (!std::isfinite(ctx.bestF)) return { x, std::numeric_limits<double>::infinity() };
+    return { ctx.bestX, ctx.bestF };
+}
+
 // ===== runLocalSearch (dispatcher) =====
 std::pair<Vec, double> runLocalSearch(const std::string& method,
                                       Problem*           prob,
@@ -1454,6 +2093,16 @@ std::pair<Vec, double> runLocalSearch(const std::string& method,
                       return localSolisWets(prob, rng, x0, "sw", maxItersOverride, maxEvalsCap);
     if (m == "lbfgsb" || m == "l-bfgs-b")
                       return localLBFGSB(prob, rng, x0, "lbfgsb", maxItersOverride, maxEvalsCap);
+    if (m == "hj" || m == "hooke-jeeves" || m == "hookejeeves")
+                      return localHookeJeeves(prob, rng, x0, "hj", maxItersOverride, maxEvalsCap);
+    if (m == "powell")
+                      return localPowell(prob, rng, x0, "powell", maxItersOverride, maxEvalsCap);
+    if (m == "rosen" || m == "rosenbrock-method" || m == "rotating-coordinates")
+                      return localRosenbrock(prob, rng, x0, "rosen", maxItersOverride, maxEvalsCap);
+    if (m == "cma11" || m == "(1+1)-cmaes" || m == "1+1-cmaes" || m == "cmaes11")
+                      return localCMA11(prob, rng, x0, "cma11", maxItersOverride, maxEvalsCap);
+    if (m == "bobyqa")
+                      return localBOBYQA(prob, rng, x0, "bobyqa", maxItersOverride, maxEvalsCap);
 
     // Unknown method: fallback, no-op local search
     return { x0, prob->evaluate(x0) };

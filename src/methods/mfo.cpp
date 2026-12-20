@@ -16,8 +16,8 @@ void MFO::ensureBounds(Vec& v){
         double hi = (j < U.size() ? U[j] :  1.0);
         if (lo > hi) std::swap(lo, hi);
         if (!std::isfinite(v[j])) v[j] = 0.5*(lo + hi);
-        if (v[j] < lo) v[j] = lo;
-        if (v[j] > hi) v[j] = hi;
+        if (v[j] < lo) v[j] = lo;   // same clipping as the reference code
+        if (v[j] > hi) v[j] = hi;   // (Flag4ub / Flag4lb)
     }
 }
 
@@ -25,16 +25,12 @@ void MFO::init(){
     if (!prob_) return;
 
     const int D = prob_->dimension();
-    // population=0 (or unset): literature default. Mirjalili's Moth-Flame
-    // Optimization family of algorithms (GWO, WOA, MFO, SCA, ...) uses a
-    // consistent benchmark convention of 30 search agents/moths across
-    // their original papers' experiments. Previously population=0
-    // silently fell back to [global] population (default 100) instead of
-    // this documented default -- fixed here.
+    // population = 0 (or unset): 30 moths, as in the experiments of
+    // Mirjalili (2015).
     const int N = std::max(4, (pop_override_ >= 4 ? pop_override_ : 30));
     this->setPopulation(N);
 
-    X_.clear(); FX_.clear();
+    X_.clear(); FX_.clear(); flames_.clear(); FF_.clear();
 
     Initializer initSampler;
     initSampler.configure(initopt_);
@@ -45,10 +41,15 @@ void MFO::init(){
     best_x_.assign(D, 0.0);
 
     for (int i=0; i<N; ++i){
+        if (prob_->calls() >= max_evals_) break;
+        ensureBounds(X_[i]);
         FX_[i] = eval(X_[i]);
         if (FX_[i] < best_f_) { best_f_ = FX_[i]; best_x_ = X_[i]; }
-        if (prob_->calls() >= max_evals_) break;
     }
+
+    // Max_iteration T: the initial population uses N evaluations, each
+    // iteration uses N more.
+    T_ = std::max<long long>(1, (max_evals_ - (long long)N) / std::max(1, N));
 
     iter_ = 0;
 
@@ -56,8 +57,8 @@ void MFO::init(){
         std::string lm  = (local_method_.empty() ? std::string("none") : local_method_);
         std::string fem = (end_local_method_.empty() ? std::string("none") : end_local_method_);
         std::fprintf(stdout,
-            "[mfo] cfg -> N=%d (population() now=%d, override=%d), b=%.4f, in-run: %s @ %.4f, final@end: %s (%s)\n",
-            N, population(), pop_override_, b_, lm.c_str(), local_rate_,
+            "[mfo] cfg -> N=%d (population() now=%d, override=%d), T=%lld, b=%.4f, in-run: %s @ %.4f, final@end: %s (%s)\n",
+            N, population(), pop_override_, T_, b_, lm.c_str(), local_rate_,
             end_local_refine_ ? "on" : "off", fem.c_str());
         std::fflush(stdout);
     }
@@ -71,80 +72,75 @@ void MFO::one_iteration(){
     const int N = (int)X_.size();
     if (N <= 0) return;
 
-    const int T_est = std::max(1, (int)(max_evals_ / std::max(1, N)));
-    const double ratio = (T_est <= 1 ? 1.0 : std::min(1.0, (double)iter_ / (double)(T_est - 1)));
+    // Iteration counter l = 1..T as in the paper / reference code.
+    const double l    = (double)(iter_ + 1);
+    const double prog = std::min(1.0, l / (double)T_);
 
-    // number of flames decreases linearly from N to 1
-    int flame_no = (int)std::lround((double)N - ratio * (double)(N - 1));
+    // eq. (3.14): flame_no = round(N - l*(N-1)/T)
+    int flame_no = (int)std::lround((double)N - prog * (double)(N - 1));
     if (flame_no < 1) flame_no = 1;
     if (flame_no > N) flame_no = N;
 
-    // Sort population -> flames
-    std::vector<int> order(N);
-    std::iota(order.begin(), order.end(), 0);
-    std::sort(order.begin(), order.end(), [&](int a, int b){ return FX_[a] < FX_[b]; });
+    // r (called 'a' in the reference code): linearly from -1 to -2
+    const double r = -1.0 - prog;
 
-    std::vector<Vec> flames;
-    flames.reserve(N);
-    for (int k=0; k<N; ++k) flames.push_back(X_[order[k]]);
+    // ---- Update flames: best N of (previous flames U current moths) -------
+    {
+        std::vector<const Vec*>  pool;  pool.reserve(2*N);
+        std::vector<double>      fpool; fpool.reserve(2*N);
+        for (int i=0; i<N; ++i){ pool.push_back(&X_[i]); fpool.push_back(FX_[i]); }
+        for (size_t k=0; k<flames_.size(); ++k){ pool.push_back(&flames_[k]); fpool.push_back(FF_[k]); }
 
-    // Keep current global best
-    if (FX_[order[0]] < best_f_) { best_f_ = FX_[order[0]]; best_x_ = X_[order[0]]; }
+        std::vector<int> idx(pool.size());
+        std::iota(idx.begin(), idx.end(), 0);
+        const int keep = std::min<int>(N, (int)idx.size());
+        std::partial_sort(idx.begin(), idx.begin() + keep, idx.end(),
+                          [&](int a, int b){ return fpool[a] < fpool[b]; });
 
+        std::vector<Vec>    newF;  newF.reserve(keep);
+        std::vector<double> newFF; newFF.reserve(keep);
+        for (int k=0; k<keep; ++k){ newF.push_back(*pool[idx[k]]); newFF.push_back(fpool[idx[k]]); }
+        flames_.swap(newF);
+        FF_.swap(newFF);
+    }
+
+    // Optional framework extension (not in the paper): local search on the
+    // best flame. Works on the memory only, so moth dynamics are unchanged.
+    if (local_rate_ > 0.0 && !local_method_.empty() && prob_->calls() < max_evals_){
+        std::uniform_real_distribution<double> Uls(0.0, 1.0);
+        if (Uls(rng_) < local_rate_){
+            auto [xloc, floc] = localSearch(local_method_, flames_[0]);
+            if (std::isfinite(floc) && floc < FF_[0]){
+                flames_[0] = std::move(xloc);
+                FF_[0]     = floc;
+            }
+        }
+    }
+
+    if (FF_[0] < best_f_) { best_f_ = FF_[0]; best_x_ = flames_[0]; }
+
+    // ---- Move moths around their flames (eq. 3.12 - 3.13) ------------------
     std::uniform_real_distribution<double> U01(0.0, 1.0);
-
     for (int i=0; i<N; ++i){
         if (prob_->calls() >= max_evals_) break;
 
-        int jfl = i;
-        if (jfl >= flame_no) jfl = flame_no - 1;
-        if (jfl < 0) jfl = 0;
+        // moth i -> flame i; moths beyond flame_no use the last flame
+        const int jfl = std::min(i, flame_no - 1);
+        const Vec& F = flames_[jfl];
 
-        const Vec& F = flames[jfl];
-
-        Vec Xnew = X_[i];
         for (int j=0; j<D; ++j){
-            double dist = std::fabs(F[j] - X_[i][j]);
-            double l = 2.0 * U01(rng_) - 1.0; // [-1,1]
-            Xnew[j] = dist * std::exp(b_ * l) * std::cos(2.0 * kPI * l) + F[j];
+            const double dist = std::fabs(F[j] - X_[i][j]);
+            const double t    = (r - 1.0) * U01(rng_) + 1.0;   // t ~ U[r, 1]
+            X_[i][j] = dist * std::exp(b_ * t) * std::cos(2.0 * kPI * t) + F[j];
         }
 
-        ensureBounds(Xnew);
-        double fnew = eval(Xnew);
+        ensureBounds(X_[i]);
+        FX_[i] = eval(X_[i]);                 // always accepted (no greedy selection)
 
-        // Greedy selection (+ optional local)
-        if (fnew < FX_[i]) {
-            if (local_rate_ > 0.0 && !local_method_.empty()){
-                if (U01(rng_) < local_rate_){
-                    auto [xloc, floc] = localSearch(local_method_, Xnew);
-                    if (std::isfinite(floc) && floc < fnew){
-                        Xnew = std::move(xloc);
-                        fnew = floc;
-                    }
-                }
-            }
-
-            X_[i] = std::move(Xnew);
-            FX_[i] = fnew;
-
-            if (fnew < best_f_){
-                best_f_ = fnew;
-                best_x_ = X_[i];
-            }
+        if (FX_[i] < best_f_){
+            best_f_ = FX_[i];
+            best_x_ = X_[i];
         }
-
-        if (prob_->calls() >= max_evals_) break;
-    }
-
-    // elitism: write best to worst
-    if (!X_.empty() && !FX_.empty()) {
-        size_t worst_idx = 0;
-        double worst_val = FX_[0];
-        for (size_t k=1; k<FX_.size(); ++k){
-            if (FX_[k] > worst_val) { worst_val = FX_[k]; worst_idx = k; }
-        }
-        X_[worst_idx]  = best_x_;
-        FX_[worst_idx] = best_f_;
     }
 
     iter_++;
@@ -157,20 +153,12 @@ void MFO::end(){
     if (!end_local_refine_ || !prob_) return;
     if (end_local_method_.empty())     return;
 
+    // Framework extension (not in the paper): refine the best solution found.
     auto [xloc, floc] = localSearch(end_local_method_, best_x_);
     if (std::isfinite(floc) && floc < best_f_) {
         best_f_ = floc;
         best_x_ = std::move(xloc);
-    }
-
-    if (!X_.empty() && !FX_.empty()) {
-        size_t worst_idx = 0;
-        double worst_val = FX_[0];
-        for (size_t k=1; k<FX_.size(); ++k){
-            if (FX_[k] > worst_val) { worst_val = FX_[k]; worst_idx = k; }
-        }
-        X_[worst_idx]  = best_x_;
-        FX_[worst_idx] = best_f_;
+        if (!flames_.empty()) { flames_[0] = best_x_; FF_[0] = best_f_; }
     }
 
     printBest();

@@ -27,7 +27,7 @@
 namespace optimsolution_gui {
 
 namespace {
-constexpr const char* kGuiVersion = "58";
+constexpr const char* kGuiVersion = "59";
 
 // Some entries of the method list are very long (a whole description), and a
 // combo box by default is as wide as its widest entry -- which made the

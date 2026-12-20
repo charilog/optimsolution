@@ -198,7 +198,7 @@ namespace optimsolution
         // local methods read their settings through the local-search
         // section instead, so they are not checked.
         {
-            static const char* kLocal[] = {"gd","lbfgs","bfgs","nm","cg","ncg","adam","mtsls1","sw","lbfgsb"};
+            static const char* kLocal[] = {"gd","lbfgs","bfgs","nm","cg","ncg","adam","mtsls1","sw","lbfgsb","hj","powell","rosen","cma11","bobyqa"};
             bool isLocal = false;
             for (const char* l : kLocal) if (to_lower_copy(method) == l) isLocal = true;
             auto p0 = makeProblem(problem);

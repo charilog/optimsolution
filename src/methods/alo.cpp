@@ -1,273 +1,195 @@
 #include "alo.h"
+#include "nature_common.h"
 #include "init.h"
-#include <cstdio>
-#include <cmath>
 #include <limits>
+#include <numeric>
+#include <array>
 
 namespace optimsolution {
 
-void ALO::ensureBounds(Vec& v){
-    const Vec& L = prob_->lb();
-    const Vec& U = prob_->ub();
-    for (size_t j=0; j<v.size(); ++j){
-        double lo = (j < L.size() ? L[j] : -1.0);
-        double hi = (j < U.size() ? U[j] :  1.0);
-        if (lo > hi) std::swap(lo, hi);
-        if (!std::isfinite(v[j])) v[j] = 0.5*(lo + hi);
-        if (v[j] < lo) v[j] = lo;
-        if (v[j] > hi) v[j] = hi;
-    }
+namespace {
+// For every 16-bit word (bit k = step k+1, 1 -> +1, 0 -> -1): the sum of the
+// 16 steps and the minimum / maximum of the partial sums p_1..p_16 (p_0 = 0
+// is handled by the caller).
+struct Chunk { int8_t sum, mn, mx; };
+const std::array<Chunk, 65536>& chunkTable()
+{
+    static const std::array<Chunk, 65536> T = [] {
+        std::array<Chunk, 65536> t{};
+        for (int w = 0; w < 65536; ++w) {
+            int p = 0, mn = 1 << 30, mx = -(1 << 30);
+            for (int k = 0; k < 16; ++k) {
+                p += ((w >> k) & 1) ? 1 : -1;
+                mn = std::min(mn, p); mx = std::max(mx, p);
+            }
+            t[w] = Chunk{ (int8_t)p, (int8_t)mn, (int8_t)mx };
+        }
+        return t;
+    }();
+    return T;
+}
+} // namespace
+
+void ALO::configure(const MethodConfig& mc)
+{
+    const int p = mc.getInt("population", 0);
+    N_ = (p >= 4) ? p : 40;                               // ALO main.m: 40 search agents
+    setPopulation(N_);
+    code_ = nature::lower(mc.getStr("variant", "code")) != "paper";   // default: ALO.m
+    walkSteps_ = std::max(0, mc.getInt("walk_steps", 0));
+    rankRoulette_ = nature::lower(mc.getStr("roulette", "inverse")) == "rank";
+    local_method_ = nature::lower(mc.getStr("local_method", ""));
+    if (local_method_ == "none") local_method_.clear();
+    local_rate_ = std::min(1.0, std::max(0.0, mc.getDbl("local_rate", 0.0)));
 }
 
-ALO::Vec ALO::randomWalkNormalized(const Vec& c, const Vec& d){
-    const int D = (int)c.size();
-    const int T = std::max(5, rw_len_);
-
-    std::uniform_real_distribution<double> U01(0.0, 1.0);
-
-    // Cumulative random walk positions (T steps)
-    Vec pos(D, 0.0);
-    Vec mn(D, 0.0), mx(D, 0.0);
-
-    // initialize mn/mx with first point (0)
-    for (int j=0; j<D; ++j){ mn[j]=0.0; mx[j]=0.0; }
-
-    // perform walk
-    for (int t=0; t<T; ++t){
-        for (int j=0; j<D; ++j){
-            double step = (U01(rng_) < 0.5 ? -1.0 : 1.0);
-            pos[j] += step;
-            if (pos[j] < mn[j]) mn[j] = pos[j];
-            if (pos[j] > mx[j]) mx[j] = pos[j];
-        }
-    }
-
-    // normalize the LAST position to [c,d]
-    Vec out(D, 0.0);
-    for (int j=0; j<D; ++j){
-        double lo = c[j], hi = d[j];
-        if (lo > hi) std::swap(lo, hi);
-        const double denom = (mx[j] - mn[j]);
-        double u = 0.5;
-        if (denom > 1e-12) {
-            u = (pos[j] - mn[j]) / denom;
-            if (u < 0.0) u = 0.0;
-            if (u > 1.0) u = 1.0;
-        }
-        out[j] = lo + u * (hi - lo);
-    }
-    return out;
-}
-
-void ALO::init(){
-    if (!prob_) return;
-
-    const int D = prob_->dimension();
-    // population=0 (or unset): literature default. Mirjalili's Ant Lion
-    // Optimizer paper (2015) follows the same benchmark convention as the
-    // rest of this author's algorithm family: 30 search agents (ants +
-    // antlions). Previously population=0 silently fell back to [global]
-    // population (default 100) instead of this documented default -- fixed here.
-    const int N = std::max(4, (pop_override_ >= 4 ? pop_override_ : 30));
-    this->setPopulation(N);
-
-    X_.clear(); FX_.clear();
-
-    Initializer initSampler;
-    initSampler.configure(initopt_);
-    X_ = initSampler.samplePopulation(*prob_, rng_, N);
-
-    FX_.assign(N, std::numeric_limits<double>::infinity());
-    best_f_ = std::numeric_limits<double>::infinity();
-    best_x_.assign(D, 0.0);
-
-    for (int i=0; i<N; ++i){
-        FX_[i] = eval(X_[i]);
-        if (FX_[i] < best_f_) { best_f_ = FX_[i]; best_x_ = X_[i]; }
-        if (prob_->calls() >= max_evals_) break;
-    }
-
-    iter_ = 0;
-
-    if (debug_alo_) {
-        std::string lm  = (local_method_.empty() ? std::string("none") : local_method_);
-        std::string fem = (end_local_method_.empty() ? std::string("none") : end_local_method_);
-        std::fprintf(stdout,
-            "[alo] cfg -> N=%d (population() now=%d, override=%d), rw_len=%d, in-run: %s @ %.4f, final@end: %s (%s)\n",
-            N, population(), pop_override_, rw_len_, lm.c_str(), local_rate_,
-            end_local_refine_ ? "on" : "off", fem.c_str());
-        std::fflush(stdout);
-    }
-
-    printBest();
-}
-
-void ALO::one_iteration(){
-    if (!prob_) return;
-    const int D = prob_->dimension();
-    const int N = (int)X_.size();
-    if (N <= 0) return;
-
-    // iteration-based progress (robust across different populations)
-    const int T_est = std::max(1, (int)(max_evals_ / std::max(1, N)));
-    const double ratio = (T_est <= 1 ? 1.0 : std::min(1.0, (double)iter_ / (double)(T_est - 1)));
-
-    // ALO shrinking factor (common piecewise strategy)
-    double I = 1.0;
-    if (ratio > 0.95)      I = 1e6;
-    else if (ratio > 0.90) I = 1e5;
-    else if (ratio > 0.75) I = 1e4;
-    else if (ratio > 0.50) I = 1e3;
-    else if (ratio > 0.10) I = 1e2;
-    else                   I = 1.0;
-
-    const Vec& L = prob_->lb();
-    const Vec& U = prob_->ub();
-
-    // Sort antlions by fitness (ascending)
-    std::vector<int> order(N);
-    std::iota(order.begin(), order.end(), 0);
-    std::sort(order.begin(), order.end(), [&](int a, int b){ return FX_[a] < FX_[b]; });
-
-    // Elite (best antlion)
-    Vec elite = X_[order[0]];
-    double elite_f = FX_[order[0]];
-    if (elite_f < best_f_) { best_f_ = elite_f; best_x_ = elite; }
-    else { elite = best_x_; } // keep globally best
-
-    // Roulette weights: 1/(rank+1) assigned to original indices
-    std::vector<double> w(N, 0.0);
-    for (int k=0; k<N; ++k){
-        w[order[k]] = 1.0 / (double)(k + 1);
-    }
-    std::discrete_distribution<int> pickAntlion(w.begin(), w.end());
-    std::uniform_real_distribution<double> U01(0.0, 1.0);
-
-    // Generate ants
-    std::vector<Vec> ants;
-    std::vector<double> antsF;
-    ants.reserve(N);
-    antsF.reserve(N);
-
-    for (int i=0; i<N; ++i){
-        int aidx = pickAntlion(rng_);
-        const Vec& al = X_[aidx];
-
-        Vec c1(D), d1(D), c2(D), d2(D);
-        for (int j=0; j<D; ++j){
-            double lo = (j < (int)L.size() ? L[j] : -1.0);
-            double hi = (j < (int)U.size() ? U[j] :  1.0);
-            if (lo > hi) std::swap(lo, hi);
-            const double range = (hi - lo);
-            const double rad = (I <= 1.0 ? range : range / I);
-
-            c1[j] = al[j]    - rad;
-            d1[j] = al[j]    + rad;
-            c2[j] = elite[j] - rad;
-            d2[j] = elite[j] + rad;
-
-            // clamp
-            if (c1[j] < lo) c1[j] = lo;
-            if (d1[j] > hi) d1[j] = hi;
-            if (c2[j] < lo) c2[j] = lo;
-            if (d2[j] > hi) d2[j] = hi;
-        }
-
-        Vec rw1 = randomWalkNormalized(c1, d1);
-        Vec rw2 = randomWalkNormalized(c2, d2);
-
-        Vec x(D, 0.0);
-        for (int j=0; j<D; ++j) x[j] = 0.5 * (rw1[j] + rw2[j]);
-        ensureBounds(x);
-
-        double fx = eval(x);
-
-        // Optional in-run local
-        if (local_rate_ > 0.0 && !local_method_.empty()){
-            if (U01(rng_) < local_rate_){
-                auto [xloc, floc] = localSearch(local_method_, x);
-                if (std::isfinite(floc) && floc < fx){
-                    x  = std::move(xloc);
-                    fx = floc;
-                }
+// One exact +-1 random walk of `steps` steps (X_0 = 0); returns the value at
+// index k, normalised from [min X, max X] onto [c, d] (Eq. 2.7).
+double ALO::walkAt(long long k, long long steps, double c, double d)
+{
+    const auto& tab = chunkTable();
+    long long pos = 0, mn = 0, mx = 0, Xk = 0, done = 0;
+    bool haveK = (k == 0);
+    uint64_t word = 0; int left = 0;
+    while (done < steps) {
+        if (left == 0) { word = rng_(); left = 4; }
+        const unsigned w16 = (unsigned)(word & 0xFFFFu);
+        word >>= 16; --left;
+        const long long n = std::min<long long>(16, steps - done);
+        if (n == 16 && (haveK || k > done + 16)) {
+            const Chunk& ch = tab[w16];
+            mn = std::min(mn, pos + ch.mn);
+            mx = std::max(mx, pos + ch.mx);
+            pos += ch.sum;
+            done += 16;
+        } else {
+            for (long long q = 0; q < n; ++q) {
+                pos += ((w16 >> q) & 1u) ? 1 : -1;
+                ++done;
+                if (pos < mn) mn = pos;
+                if (pos > mx) mx = pos;
+                if (!haveK && done == k) { Xk = pos; haveK = true; }
             }
         }
-
-        ants.push_back(std::move(x));
-        antsF.push_back(fx);
-
-        if (fx < best_f_) { best_f_ = fx; best_x_ = ants.back(); }
-
-        if (prob_->calls() >= max_evals_) break;
+        if (!haveK && done == k) { Xk = pos; haveK = true; }
     }
-
-    // Combine antlions + ants and select best N
-    std::vector<Vec> combX;
-    std::vector<double> combF;
-    combX.reserve((size_t)N + ants.size());
-    combF.reserve((size_t)N + ants.size());
-
-    for (int i=0; i<N; ++i){ combX.push_back(X_[i]); combF.push_back(FX_[i]); }
-    for (size_t k=0; k<ants.size(); ++k){ combX.push_back(std::move(ants[k])); combF.push_back(antsF[k]); }
-
-    std::vector<int> cord((int)combF.size());
-    std::iota(cord.begin(), cord.end(), 0);
-    std::sort(cord.begin(), cord.end(), [&](int a, int b){ return combF[a] < combF[b]; });
-
-    const int Nkeep = std::min(N, (int)cord.size());
-    std::vector<Vec> newX;
-    std::vector<double> newF;
-    newX.reserve(Nkeep);
-    newF.reserve(Nkeep);
-
-    for (int k=0; k<Nkeep; ++k){
-        int idx = cord[k];
-        newX.push_back(std::move(combX[idx]));
-        newF.push_back(combF[idx]);
-    }
-
-    X_.swap(newX);
-    FX_.swap(newF);
-
-    // elitism: write best into worst position
-    if (!X_.empty() && !FX_.empty()) {
-        size_t worst_idx = 0;
-        double worst_val = FX_[0];
-        for (size_t k=1; k<FX_.size(); ++k){
-            if (FX_[k] > worst_val) { worst_val = FX_[k]; worst_idx = k; }
-        }
-        X_[worst_idx]  = best_x_;
-        FX_[worst_idx] = best_f_;
-    }
-
-    iter_++;
-
-    printBest();
-    updateStop(FX_);
+    if (mx == mn) return c;
+    return c + (double)(Xk - mn) * (d - c) / (double)(mx - mn);
 }
 
-void ALO::end(){
-    if (!end_local_refine_ || !prob_) return;
-    if (end_local_method_.empty())     return;
-
-    auto [xloc, floc] = localSearch(end_local_method_, best_x_);
-    if (std::isfinite(floc) && floc < best_f_) {
-        best_f_ = floc;
-        best_x_ = std::move(xloc);
+// Random_walk_around_antlion(..., A, t)(t, :) for every dimension.
+void ALO::walkAround(const Vec& A, long long t, Vec& out)
+{
+    const int D = (int)A.size();
+    const Vec& lb = prob_->lb();
+    const Vec& ub = prob_->ub();
+    const double T = (double)T_, tt = (double)t;
+    double I = 1.0;
+    const double base = code_ ? 1.0 : 0.0;
+    if (tt > T / 10.0)       I = base + 1e2 * (tt / T);
+    if (tt > T / 2.0)        I = base + 1e3 * (tt / T);
+    if (tt > T * 0.75)       I = base + 1e4 * (tt / T);
+    if (tt > T * 0.9)        I = base + 1e5 * (tt / T);
+    if (tt > T * 0.95)       I = base + 1e6 * (tt / T);
+    std::uniform_real_distribution<double> U01(0.0, 1.0);
+    const double sl = (!code_ || U01(rng_) < 0.5) ? 1.0 : -1.0;     // lb = lb + A  /  -lb + A
+    const double su = (!code_ || U01(rng_) >= 0.5) ? 1.0 : -1.0;    // ub = ub + A  /  -ub + A
+    // RWs(t,:) = X after t-1 of T steps (exact), or the same fraction of a shorter walk
+    long long steps = T_, k = t - 1;
+    if (walkSteps_ > 0 && walkSteps_ < T_) {
+        steps = walkSteps_;
+        k = std::llround((double)(t - 1) * (double)steps / (double)T_);
     }
-
-    // write best to worst position
-    if (!X_.empty() && !FX_.empty()) {
-        size_t worst_idx = 0;
-        double worst_val = FX_[0];
-        for (size_t k=1; k<FX_.size(); ++k){
-            if (FX_[k] > worst_val) { worst_val = FX_[k]; worst_idx = k; }
-        }
-        X_[worst_idx]  = best_x_;
-        FX_[worst_idx] = best_f_;
+    out.resize(D);
+    for (int j = 0; j < D; ++j) {
+        const double c = sl * lb[j] / I + A[j];
+        const double d = su * ub[j] / I + A[j];
+        out[j] = walkAt(k, steps, c, d);
     }
+}
 
+int ALO::roulette()
+{
+    const int N = (int)FAL_.size();
+    std::uniform_real_distribution<double> U01(0.0, 1.0);
+    std::vector<double> acc(N);
+    double s = 0.0;
+    for (int k = 0; k < N; ++k) {
+        s += rankRoulette_ ? 1.0 / (k + 1) : 1.0 / FAL_[k];     // IEEE: 1/0 = Inf
+        acc[k] = s;
+    }
+    const double p = U01(rng_) * acc[N - 1];
+    for (int k = 0; k < N; ++k) if (acc[k] > p) return k;       // NaN compares false
+    return 0;                                                    // chosen_index = -1 -> 1
+}
+
+void ALO::init()
+{
+    if (!prob_) return;
+    const int D = prob_->dimension();
+    setPopulation(N_);
+    Initializer ini; ini.configure(initopt_);
+    AL_ = ini.samplePopulation(*prob_, rng_, N_);
+    FAL_.assign(N_, std::numeric_limits<double>::infinity());
+    best_f_ = std::numeric_limits<double>::infinity();
+    best_x_.assign(D, 0.0);
+    for (int i = 0; i < N_ && prob_->calls() < max_evals_; ++i) {
+        nature::clip(AL_[i], *prob_);
+        FAL_[i] = nature::finiteOr(prob_->evaluate(AL_[i]));
+        if (FAL_[i] < best_f_) { best_f_ = FAL_[i]; best_x_ = AL_[i]; }
+    }
+    std::vector<int> o(N_); std::iota(o.begin(), o.end(), 0);
+    std::stable_sort(o.begin(), o.end(), [&](int a, int b) { return FAL_[a] < FAL_[b]; });
+    std::vector<Vec> A2; std::vector<double> F2;
+    for (int k : o) { A2.push_back(AL_[k]); F2.push_back(FAL_[k]); }
+    AL_.swap(A2); FAL_.swap(F2);
+    elite_ = AL_[0]; eliteF_ = FAL_[0];
+    T_ = std::max<long long>(2, max_evals_ / std::max(1, N_));   // Max_iter; init = iteration 1
+    t_ = 1;
     printBest();
+}
+
+void ALO::one_iteration()
+{
+    if (!prob_ || AL_.empty()) return;
+    const int N = (int)AL_.size();
+    ++t_;
+    const long long t = std::min(t_, T_);
+
+    std::vector<Vec> ants; std::vector<double> fants;
+    Vec RA, RE;
+    for (int i = 0; i < N; ++i) {
+        if (prob_->calls() >= max_evals_) break;
+        const int j = roulette();
+        walkAround(AL_[j], t, RA);
+        walkAround(elite_, t, RE);
+        Vec ant(RA.size());
+        for (size_t d = 0; d < ant.size(); ++d) ant[d] = 0.5 * (RA[d] + RE[d]);   // Eq. 2.13
+        nature::clip(ant, *prob_);
+        const double f = nature::finiteOr(prob_->evaluate(ant));
+        if (f < best_f_) { best_f_ = f; best_x_ = ant; }
+        ants.push_back(std::move(ant)); fants.push_back(f);
+    }
+    // antlions = best N of antlions + ants
+    std::vector<Vec> P = AL_; std::vector<double> FP = FAL_;
+    for (size_t k = 0; k < ants.size(); ++k) { P.push_back(std::move(ants[k])); FP.push_back(fants[k]); }
+    std::vector<int> o(P.size()); std::iota(o.begin(), o.end(), 0);
+    std::stable_sort(o.begin(), o.end(), [&](int a, int b) { return FP[a] < FP[b]; });
+    for (int k = 0; k < N; ++k) { AL_[k] = P[o[k]]; FAL_[k] = FP[o[k]]; }
+    if (FAL_[0] < eliteF_) { elite_ = AL_[0]; eliteF_ = FAL_[0]; }
+    AL_[0] = elite_; FAL_[0] = eliteF_;
+
+    std::uniform_real_distribution<double> U01(0.0, 1.0);
+    if (local_rate_ > 0.0 && !local_method_.empty() && prob_->calls() < max_evals_ &&
+        U01(rng_) < local_rate_) {
+        auto r = localSearch(local_method_, elite_);
+        if (std::isfinite(r.second) && r.second < eliteF_) {
+            elite_ = r.first; eliteF_ = r.second; AL_[0] = elite_; FAL_[0] = eliteF_;
+            if (eliteF_ < best_f_) { best_f_ = eliteF_; best_x_ = elite_; }
+        }
+    }
+    printBest();
+    updateStop(FAL_);
 }
 
 } // namespace optimsolution

@@ -1,157 +1,82 @@
 #pragma once
+// ----------------------------------------------------------------------------
+// HHO - Harris Hawks Optimization
+//   A.A. Heidari, S. Mirjalili, H. Faris, I. Aljarah, M. Mafarja, H. Chen,
+//   "Harris hawks optimization: Algorithm and applications", Future
+//   Generation Computer Systems 97 (2019) 849-872,
+//   doi:10.1016/j.future.2019.02.028.
+//
+//   Checked line by line against the authors' "HHO brief.pdf" and their
+//   MATLAB code HHO.m (aliasgharheidari.com / MathWorks File Exchange).
+//
+//   E1 = 2 (1 - t/T); for every hawk E0 = 2 rand - 1, E = E1 E0       (Eq. 3)
+//   |E| >= 1, exploration (Eq. 1, 2), r1..r4, q scalars in (0,1):
+//     q >= 0.5 : X = Xrand - r1 |Xrand - 2 r2 X|
+//     q <  0.5 : X = (Xrabbit - Xm) - r3 (LB + r4 (UB - LB)),  Xm = mean of hawks
+//   |E| <  1, r = rand, J = 2 (1 - r5):
+//     r >= 0.5, |E| >= 0.5  soft besiege      (Eq. 4, 5): X = (Xrabbit - X) - E |J Xrabbit - X|
+//     r >= 0.5, |E| <  0.5  hard besiege      (Eq. 6):    X = Xrabbit - E |Xrabbit - X|
+//     r <  0.5, |E| >= 0.5  soft besiege with progressive rapid dives (Eq. 7-10):
+//         Y = Xrabbit - E |J Xrabbit - X|;  Z = Y + S .* LF(D), S ~ U(0,1)^D
+//         X = Y if F(Y) < F(X), else Z if F(Z) < F(X)  (Z only evaluated if Y fails)
+//     r <  0.5, |E| <  0.5  hard besiege with progressive rapid dives (Eq. 11-13):
+//         as above with Y = Xrabbit - E |J Xrabbit - Xm|
+//   LF(D) = s * u * sigma / |v|^(1/beta), beta = 1.5                  (Eq. 9)
+//   Positions are replaced unconditionally except in the two dive moves;
+//   the rabbit (best so far) is fixed during an iteration and updated after
+//   the hawks have been evaluated. No elitism.
+//
+//   [hho] variant = paper: s = 0.01 in LF (Eq. 9 of the brief);
+//   Xm = mean of the hawks at the start of the iteration.
+//   [hho] variant = code (default -- the published results come from this
+//   code; with s = 0.01 the dives hardly move, cec2017f1 D = 30: 1.9e10
+//   against 8.8e6): HHO.m -- LF without the factor 0.01, and Xm
+//   recomputed from the partly updated population at each use (mean(X)).
+//   Common to both:
+//   * u, v of LF are N(0,1) as in HHO.m (the brief says "random values
+//     inside (0,1)", which would make every dive step positive);
+//   * Y and Z are clipped to the box before they are evaluated (HHO.m
+//     evaluates them unclipped -- the framework never evaluates outside the
+//     box); HHO.m re-evaluates F(X) for each dive comparison and the whole
+//     population at the start of each iteration: here each point is
+//     evaluated once (same values for a deterministic f);
+//   * t/T is the fraction of the evaluation budget used, because the dives
+//     make the number of evaluations per iteration variable.
+//   Population 30 as in the paper's experiments.
+//
+//   The audit's translation-invariant ablation (methods/ablation/hho_ti.h)
+//   is a subclass that sets ti_ = true: |Xrand - 2 r2 X| -> |2 r2 (Xrand - X)|,
+//   (Xrabbit - Xm) - r3 (LB + r4 (UB - LB)) -> (LB + r4 (UB - LB)) + r3 (Xrabbit - Xm),
+//   |J Xrabbit - X| -> |J (Xrabbit - X)|, |J Xrabbit - Xm| -> |J (Xrabbit - Xm)|.
+// ----------------------------------------------------------------------------
 #include "optimizer.h"
 #include <vector>
-#include <random>
-#include <limits>
-#include <numeric>
-#include <algorithm>
 #include <string>
-#include <cctype>
-#include <cmath>
 
 namespace optimsolution {
 
 class HHO : public Optimizer {
 public:
-    HHO() = default;
-    ~HHO() override = default;
-
     std::string methodShortName() const override { return "HHO"; }
-    std::string methodFullName()  const override { return "Harris Hawks Optimization"; }
+    std::string methodFullName()  const override { return "Harris Hawks Optimization (Heidari et al. 2019)"; }
 
-    void setEndLocalFromGlobal(bool enable, const std::string& method) override {
-        end_local_refine_ = enable;
-        end_local_method_ = method;
-    }
+    void configure(const MethodConfig& mc) override;
 
-    void configure(const MethodConfig& mc) override {
-        // helpers
-        auto to_lower = [](std::string s){ for (auto &c: s) c = (char)std::tolower((unsigned char)c); return s; };
-        auto trim = [](std::string s){
-            size_t a = 0, b = s.size();
-            while (a < b && std::isspace((unsigned char)s[a])) ++a;
-            while (b > a && std::isspace((unsigned char)s[b-1])) --b;
-            return s.substr(a, b-a);
-        };
-        auto parse_bool = [&](std::string s, bool fb)->bool{
-            s = to_lower(trim(s));
-            if (s=="1"||s=="true"||s=="on"||s=="yes") return true;
-            if (s=="0"||s=="false"||s=="off"||s=="no") return false;
-            return fb;
-        };
-        auto parse_int = [&](std::string s, int fb)->int{
-            s = trim(s); if (s.empty()) return fb;
-            try{ size_t pos=0; long v=std::stol(s,&pos); if(pos==s.size()) return (int)v; }catch(...) {}
-            return fb;
-        };
-        auto parse_double = [&](std::string s, double fb)->double{
-            s = trim(s); if (s.empty()) return fb;
-            try{ size_t pos=0; double v=std::stod(s,&pos); if(pos==s.size() && std::isfinite(v)) return v; }catch(...) {}
-            return fb;
-        };
-
-        // Levy beta
-        beta_ = mc.getDbl("beta", mc.getDbl("levy_beta", beta_));
-        beta_ = parse_double(mc.getStr("beta", mc.getStr("levy_beta", std::to_string(beta_))), beta_);
-        if (beta_ < 1.01) beta_ = 1.01;
-        if (beta_ > 1.99) beta_ = 1.99;
-
-        // In-run local (aliases)
-        std::string lm = mc.getStr("local_method",
-                         mc.getStr("local.method",
-                         mc.getStr("inrun_local",
-                         local_method_)));
-        lm = to_lower(trim(lm));
-
-        double lr = mc.getDbl("local_rate",
-                      mc.getDbl("local.rate",
-                      mc.getDbl("inrun_rate",
-                      local_rate_)));
-        lr = parse_double(mc.getStr("local_rate",
-                   mc.getStr("local.rate",
-                   mc.getStr("inrun_rate", std::to_string(lr)))), lr);
-
-        if (lr < 0.0) lr = 0.0;
-        if (lr > 1.0) lr = 1.0;
-        if (lm == "none" || lm == "off" || lm == "0") {
-            local_method_.clear();
-            local_rate_ = 0.0;
-        } else {
-            local_method_ = lm;
-            local_rate_   = lr;
-        }
-
-        // Population override from [hho]
-        int p = -1;
-        p = mc.getInt("population",
-            mc.getInt("Population",
-            mc.getInt("pop",
-            mc.getInt("Pop", -1))));
-        if (p < 0) p = parse_int(mc.getStr("population", ""), -1);
-        if (p < 0) p = parse_int(mc.getStr("Population", ""), -1);
-        if (p < 0) p = parse_int(mc.getStr("pop", ""), -1);
-        if (p < 0) p = parse_int(mc.getStr("Pop", ""), -1);
-        if (p >= 4) {
-            pop_override_ = p;
-            this->setPopulation(pop_override_);
-        }
-
-        // Final local at end (aliases; also accepts typo end_local_refin)
-        int flg = mc.getInt("end_local_refine",
-                  mc.getInt("final_local",
-                  mc.getInt("final.local",
-                  end_local_refine_ ? 1 : 0)));
-        flg = mc.getInt("end_local_refin", flg);
-        std::string flg_s = mc.getStr("end_local_refine",
-                            mc.getStr("final_local",
-                            mc.getStr("final.local",
-                            mc.getStr("end_local_refin", std::string{}))));
-        bool fl_enable = parse_bool(flg_s, flg != 0);
-
-        std::string flm = mc.getStr("end_local_method",
-                          mc.getStr("final_local_method",
-                          mc.getStr("final.method",
-                          end_local_method_)));
-        flm = to_lower(trim(flm));
-
-        end_local_refine_ = fl_enable;
-        end_local_method_ = flm;
-
-        debug_hho_ = mc.getInt("debug_hho", debug_hho_);
-        debug_hho_ = parse_int(mc.getStr("debug_hho", std::to_string(debug_hho_)), debug_hho_);
-    }
-
+protected:
     void init() override;
     void one_iteration() override;
-    void end() override;
+
+    bool ti_ = false;          // translation-invariant ablation (audit)
 
 private:
-    using Vec = std::vector<double>;
-    void ensureBounds(Vec& v);
-    inline double eval(const Vec& v){
-        double f = prob_->evaluate(v);
-        if (!std::isfinite(f)) f = 1e100;
-        return f;
-    }
-
-    Vec meanPop() const;
-    Vec levyFlight(int D);
-
-private:
+    double evalPoint(Vec& x);
     std::vector<Vec>    X_;
-    std::vector<double> FX_;
-
-    std::string local_method_ = "lbfgs";
-    double      local_rate_   = 0.0;
-
-    bool        end_local_refine_ = false;
-    std::string end_local_method_;
-
-    int         debug_hho_ = 0;
-    int         pop_override_ = -1;
-
-    double      beta_ = 1.5; // Levy exponent
-    long long   iter_ = 0;
+    std::vector<double> F_;
+    int    N_ = 30;
+    bool   code_ = false;
+    double s_ = 0.01, beta_ = 1.5;
+    std::string local_method_;
+    double      local_rate_ = 0.0;
 };
 
 } // namespace optimsolution

@@ -94,7 +94,7 @@ public:
     PEAO() = default;
     ~PEAO() override = default;
     std::string methodShortName() const override { return "peao"; }
-    std::string methodFullName()  const override { return "PEAO (Propagation-Enzyme Adaptive Optimizer)"; }
+    std::string methodFullName()  const override { return "PEAO (Parallel Enzyme Action Optimizer)"; }
 
     void setEndLocalFromGlobal(bool enable, const std::string& method) override {
         end_local_refine_ = enable;

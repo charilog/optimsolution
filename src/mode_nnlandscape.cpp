@@ -178,7 +178,8 @@ std::string toLowerCopy(const std::string& s) {
 bool isLocalMethod(const std::string& m) {
     return m == "gd" || m == "lbfgs" || m == "bfgs" || m == "nm" ||
            m == "cg" || m == "ncg"   || m == "adam" ||
-           m == "mtsls1" || m == "sw" || m == "lbfgsb";
+           m == "mtsls1" || m == "sw" || m == "lbfgsb" ||
+           m == "hj" || m == "powell" || m == "rosen" || m == "cma11" || m == "bobyqa";
 }
 
 // CSV-escapes a field that may contain a raw comma (e.g. multi-layer

@@ -193,6 +193,43 @@ std::pair<Vec, double> localAdam(
     int            maxItersOverride = -1,
     long long      maxEvalsCap = -1);
 
+// ---------------------------------------------------------------------------
+// Derivative-free direct-search methods (no prob->gradient() call). Same
+// signature and conventions as above; each reads its own section ([hj],
+// [powell], [rosen], [cma11]) with a per-call max_evals, and returns the best
+// point it evaluated (always inside the box).
+// ---------------------------------------------------------------------------
+
+// Hooke & Jeeves (1961) pattern search.
+std::pair<Vec, double> localHookeJeeves(
+    Problem* prob, std::mt19937_64& rng, const Vec& x0,
+    const std::string& section = "hj", int maxItersOverride = -1, long long maxEvalsCap = -1);
+
+// Powell (1964) conjugate-direction method with Brent (1973) line search
+// (bracketing clipped to the feasible segment of the box).
+std::pair<Vec, double> localPowell(
+    Problem* prob, std::mt19937_64& rng, const Vec& x0,
+    const std::string& section = "powell", int maxItersOverride = -1, long long maxEvalsCap = -1);
+
+// Rosenbrock (1960) method of rotating coordinates (Gram-Schmidt rotation).
+std::pair<Vec, double> localRosenbrock(
+    Problem* prob, std::mt19937_64& rng, const Vec& x0,
+    const std::string& section = "rosen", int maxItersOverride = -1, long long maxEvalsCap = -1);
+
+// (1+1)-CMA-ES with Cholesky update (Igel, Suttorp & Hansen, GECCO 2006).
+// O(D^2) work per evaluation.
+std::pair<Vec, double> localCMA11(
+    Problem* prob, std::mt19937_64& rng, const Vec& x0,
+    const std::string& section = "cma11", int maxItersOverride = -1, long long maxEvalsCap = -1);
+
+// BOBYQA, Powell (2009): trust region on quadratic interpolation models,
+// bound constraints handled natively. Powell's code (C translation by
+// E. Thiebaut) in src/third_party/bobyqa; variables are scaled to [0,1].
+// Here maxItersOverride counts evaluations. Section [bobyqa].
+std::pair<Vec, double> localBOBYQA(
+    Problem* prob, std::mt19937_64& rng, const Vec& x0,
+    const std::string& section = "bobyqa", int maxItersOverride = -1, long long maxEvalsCap = -1);
+
 // Path of the settings file that the local searches read their [gd]/[lbfgs]/
 // [bfgs]/[nm] sections from (default: "optimsolution.cfg" in the current
 // directory). main() sets it to the file it actually located.
@@ -202,7 +239,7 @@ void setLocalSearchConfigPath(const std::string& path);
 // While an instance is alive, every local search running on the SAME thread
 // that reads `section` sees the settings-file values overlaid with `kv`.
 // Used by the local methods when they run as stand-alone methods
-// (src/methods/local_methods.cpp), so that parameter values supplied
+// (src/local_methods.cpp), so that parameter values supplied
 // through MethodConfig -- e.g. a sensitivity sweep over [adam] lr -- really
 // apply. thread_local, hence safe in the OpenMP parallel-runs modes.
 class ScopedLocalSearchOverride {
