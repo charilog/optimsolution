@@ -208,6 +208,8 @@ add_library(optimcore
     src/methods/rembo.cpp
     src/methods/ccdg2.cpp
     src/methods/shadeils.cpp
+    src/methods/grace.cpp
+    src/methods/qhop.cpp
     src/methods/mts.cpp
     src/methods/mos.cpp
     src/methods/mlshadespa.cpp
@@ -264,6 +266,28 @@ add_library(optimcore
     src/methods/alo.cpp
     src/methods/hho.cpp
     src/methods/mfo.cpp
+    src/methods/bbo.cpp
+    src/methods/clonalg.cpp
+    src/methods/ssa.cpp
+    src/methods/ao.cpp
+    src/methods/hgs.cpp
+    src/methods/runopt.cpp
+    src/methods/info.cpp
+    src/methods/rime.cpp
+    src/methods/gjo.cpp
+    src/methods/bwo.cpp
+    src/methods/ngo.cpp
+    src/methods/dbo.cpp
+    src/methods/golf.cpp
+    src/methods/avoa.cpp
+    src/methods/rsa.cpp
+    src/methods/da.cpp
+    src/methods/coa.cpp
+    src/methods/shade.cpp
+    src/methods/rcmaes.cpp
+    src/methods/direct.cpp
+    src/methods/chs.cpp
+    src/methods/fbtde.cpp
     src/methods/mvo.cpp
     src/methods/sma.cpp
     src/methods/mpa.cpp
@@ -288,7 +312,6 @@ add_library(optimcore
 	src/methods/apso.cpp
 	src/methods/dmspso.cpp
 	
-    src/methods/local_methods.cpp
 
     src/methods/nsga2.cpp
     src/methods/moead.cpp
@@ -296,6 +319,8 @@ add_library(optimcore
 
     src/problems/nn_problem.cpp
     src/localsearch.cpp
+    src/third_party/bobyqa/bobyqa.c
+    src/local_methods.cpp
     src/factory.cpp
     src/options.cpp
     src/stop.cpp
