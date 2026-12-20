@@ -92,6 +92,7 @@ SUCCESS_THR = 1e-8
 
 
 SUITE = None     # 'cec2017' or 'bbob', from the file names or --suite
+USED_EVALS = {}  # (trace file, run) -> evaluations at the last row of the trace
 
 
 def fstar_of(problem_k):
@@ -130,7 +131,7 @@ def scan(dirs):
     return found, (suites.pop() if suites else None)
 
 
-def read_runs_csv(path, k, hits=None):
+def read_runs_csv(path, k, hits=None, hits_lo=None):
     out = {}
     with open(path, newline='', encoding='utf-8') as f:
         for row in csv.DictReader(f):
@@ -140,23 +141,37 @@ def read_runs_csv(path, k, hits=None):
             if hits is not None and 'hit_evals' in row:
                 h = (row.get('hit_evals') or '').strip()
                 hits[r] = float(h) if h not in ('', '-1') else None
+                if hits_lo is not None:
+                    hits_lo[r] = hits[r]
     return out
 
 
-def read_convergence_csv(path, fstar=None, hits=None):
+def read_convergence_csv(path, fstar=None, hits=None, hits_lo=None):
     """last best_f of every run; with fstar and hits, also the evaluations at which
-    the error best_f - fstar first fell to 1e-8 or below (None = never)"""
+    the error best_f - fstar first fell to 1e-8 or below (None = never). The trace
+    has one row per iteration, so this is the end of the iteration in which the
+    target was reached; hits_lo receives the start of that iteration (the
+    evaluations of the previous row, 0 for the first), so the true first hit lies
+    in (hits_lo, hits]."""
     last = {}
+    prev = {}
     with open(path, newline='', encoding='utf-8') as f:
         for row in csv.DictReader(f):
             r = int(row['run'])
             fb = float(row['best_f'])
+            ev = float(row['evals'])
             last[r] = fb                        # rows are in order: keep the last
+            USED_EVALS[(path, r)] = ev
             if hits is not None:
                 if r not in hits:
                     hits[r] = None
+                    if hits_lo is not None:
+                        hits_lo[r] = None
                 if hits[r] is None and fb - fstar <= SUCCESS_THR:
-                    hits[r] = float(row['evals'])
+                    hits[r] = ev
+                    if hits_lo is not None:
+                        hits_lo[r] = prev.get(r, 0.0)
+            prev[r] = ev
     return last
 
 
@@ -274,6 +289,12 @@ def main():
     ap.add_argument('--uscore', action='store_true',
                     help='also compare speed and accuracy with the trial-based dominance (U-score) of Price, Kumar and Suganthan (2023); '
                          'needs the time to the target of every run (from *_convergence.csv, the hit_evals column of *_runs.csv or of --from-long)')
+    ap.add_argument('--hit-time', choices=['end', 'start'], default='end',
+                    help='for --uscore with times read from *_convergence.csv: end (default) or start of the iteration '
+                         'in which the target was reached; the true first hit lies between the two')
+    ap.add_argument('--exact-hits', action='store_true',
+                    help='for --uscore: take the time to the target from the hit_evals column of *_runs.csv '
+                         '(the exact evaluation, OptimSolution 59 and later) even when a convergence trace exists')
     ap.add_argument('--zero-mean', action='store_true',
                     help='do not zero single runs; average the raw errors and record a MEAN error <= 1e-8 as 0 (rule of the ablation study)')
     a = ap.parse_args()
@@ -295,6 +316,7 @@ def main():
     keep = set(m.strip().lower() for m in a.methods.split(',')) if a.methods else None
     long_finals = defaultdict(dict)
     long_hits = defaultdict(dict)
+    long_hits_lo = defaultdict(dict)
     if a.from_long:
         with open(a.from_long, newline='', encoding='utf-8') as f:
             for row in csv.DictReader(f):
@@ -303,10 +325,14 @@ def main():
                 if 'hit_evals' in row:
                     h = (row.get('hit_evals') or '').strip()
                     long_hits[key][int(row['run'])] = float(h) if h else None
+                    hl = (row.get('hit_evals_lo') or '').strip() if 'hit_evals_lo' in row else h
+                    long_hits_lo[key][int(row['run'])] = float(hl) if hl else None
     os.makedirs(a.out, exist_ok=True)
 
     errors = {}      # (method, k, dim) -> [errors by run]
     hit_times = {}   # (method, k, dim) -> [evaluations to reach error <= 1e-8, None = never] by run
+    hit_lo = {}      # (method, k, dim) -> [start of the iteration of that hit (trace) or the hit itself] by run
+    used = {}        # (method, k, dim) -> evaluations used by each run (last row of the trace)
     sum_only = {}    # (method, k, dim) -> (n_runs, best, mean, sd) from *_summary.csv only
     finals = {}
     for key in sorted(set(found) | set(long_finals)):
@@ -315,9 +341,11 @@ def main():
             continue
         src = found.get(key, {'runs': [], 'convergence': [], 'summary': []})
         hts = {}
+        hlo = {}
         if key in long_finals:
             fin = long_finals[key]
             hts = long_hits.get(key, {})
+            hlo = long_hits_lo.get(key, {})
         elif not src['runs'] and not src['convergence'] and src['summary']:
             n, mn, me, sdv = read_summary_csv(pick(src['summary'], 'summary', key))
             fs = fstar_of(k)
@@ -327,14 +355,18 @@ def main():
             sum_only[key] = (n, max(0.0, mn - fs), em, sdv)
             continue
         elif src['runs']:
-            fin = read_runs_csv(pick(src['runs'], 'runs', key), k, hts)
-            if src['convergence'] and a.uscore:
+            fin = read_runs_csv(pick(src['runs'], 'runs', key), k, hts, hlo)
+            if src['convergence'] and a.uscore and not a.exact_hits:
                 # time to the target from the convergence trace, with the same resolution
                 # (one point per generation) as for the methods that have only a trace
-                hts = {}
-                read_convergence_csv(pick(src['convergence'], 'convergence', key), fstar_of(k), hts)
+                hts, hlo = {}, {}
+                cp = pick(src['convergence'], 'convergence', key)
+                read_convergence_csv(cp, fstar_of(k), hts, hlo)
+                used[key] = [v for (pp, rr), v in USED_EVALS.items() if pp == cp]
         elif src['convergence']:
-            fin = read_convergence_csv(pick(src['convergence'], 'convergence', key), fstar_of(k), hts)
+            cp = pick(src['convergence'], 'convergence', key)
+            fin = read_convergence_csv(cp, fstar_of(k), hts, hlo)
+            used[key] = [v for (pp, rr), v in USED_EVALS.items() if pp == cp]
         else:
             continue
         if len(fin) != a.runs:
@@ -348,6 +380,7 @@ def main():
         errors[key] = err
         if hts and all(r in hts for r in fin):
             hit_times[key] = [hts[r] for r in sorted(fin)]
+            hit_lo[key] = [hlo.get(r, hts[r]) for r in sorted(fin)]
 
     if not errors and not sum_only:
         sys.exit('no result files found')
@@ -362,7 +395,7 @@ def main():
         w = csv.writer(f)
         hdr = ['method', 'function', 'dim', 'run', 'final_f', 'error']
         with_hits = bool(hit_times)
-        w.writerow(hdr + (['hit_evals'] if with_hits else []))
+        w.writerow(hdr + (['hit_evals', 'hit_evals_lo'] if with_hits else []))
         for key in sorted(errors):
             m, k, d = key
             ht = hit_times.get(key)
@@ -370,7 +403,9 @@ def main():
                 row = [m, f'F{k}', d, r, repr(fb), repr(e)]
                 if with_hits:
                     h = ht[r] if ht else None
+                    hl = hit_lo[key][r] if key in hit_lo else h
                     row.append('' if h is None else f'{h:.0f}')
+                    row.append('' if hl is None else f'{hl:.0f}')
                 w.writerow(row)
 
     # ---- summary.csv
@@ -468,10 +503,12 @@ def main():
             sys.exit(f'--uscore: no time to the target for {len(miss)} cells, e.g. {miss[0]} '
                      '(needs *_convergence.csv, or hit_evals in *_runs.csv / --from-long)')
 
+        hsrc = hit_lo if a.hit_time == 'start' else hit_times
+
         def trial_keys(key):
             # smaller = better: a trial that reached the target (error <= 1e-8) beats one that did not;
             # two that reached it are ordered by the evaluations they needed, two that did not by the final error
-            return [(0, h) if h is not None else (1, e) for h, e in zip(hit_times[key], errors[key])]
+            return [(0, h) if h is not None else (1, e) for h, e in zip(hsrc[key], errors[key])]
 
         def u_pair(x, y):
             """U of trials x against trials y: wins + ties/2"""
@@ -529,6 +566,16 @@ def main():
                     for row, p, ph in zip(rows, ps, holm(ps)):
                         w.writerow(row + [f'{p:.6g}', f'{ph:.6g}'])
 
+    if used:
+        # evaluations used against the budget 10000*D, per method (from the convergence traces)
+        with open(os.path.join(a.out, 'budget_check.csv'), 'w', newline='') as f:
+            w = csv.writer(f)
+            w.writerow(['method', 'runs', 'runs_over_budget', 'max_over', 'runs_under_budget', 'max_under'])
+            for m in methods:
+                diffs = [v - 10000 * d for (mm, k, d), vs in used.items() if mm == m for v in vs]
+                if diffs:
+                    w.writerow([m, len(diffs), sum(1 for x in diffs if x > 0), max(0, max(diffs)),
+                                sum(1 for x in diffs if x < 0), max(0, -min(diffs))])
     print(f'{len(allkeys)} method/function/dimension cells ({len(sum_only)} from summary files only), methods: {", ".join(methods)}')
     print(f'results written to {os.path.abspath(a.out)}')
 

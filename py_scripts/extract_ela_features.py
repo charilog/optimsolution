@@ -59,6 +59,13 @@ def compute_features_for_file(path: str) -> dict:
         "modality": df["modality"].iloc[0],
         "separability": df["separability"].iloc[0],
     }
+    # Optional columns of the --features mode (seed of the sample and the
+    # audit shift it was evaluated under); carried through so that several
+    # samples of one (problem, dim) can be told apart downstream.
+    for col in ("seed", "shift_fraction", "shift_run"):
+        if col in df.columns:
+            meta[col] = df[col].iloc[0]
+    meta["source_file"] = os.path.basename(path)
 
     x_cols = [c for c in df.columns if c.startswith("x") and c[1:].isdigit()]
     # Keep x-columns in x1..xD numeric order (not lexicographic, which would
@@ -159,7 +166,9 @@ def main():
 
     out_df.to_csv(output_csv, index=False)
     print(f"\nWrote {len(out_df)} rows x {len(out_df.columns)} columns -> {output_csv}")
-    print(f"Feature columns: {len(out_df.columns) - 5}")  # minus the 5 metadata columns
+    meta_cols = {"problem", "dim", "n_samples", "modality", "separability",
+                 "seed", "shift_fraction", "shift_run", "source_file"}
+    print(f"Feature columns: {len([c for c in out_df.columns if c not in meta_cols])}")
 
 
 if __name__ == "__main__":
