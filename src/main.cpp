@@ -113,6 +113,7 @@ static void usage(const char* argv0){
               << "  " << argv0 << " --multi <method> <problem> [dimension]\n"
               << "  " << argv0 << " --batch <batch_list_file> [output_dir]   (default output_dir: optimsolution_gui_run)\n"
               << "  " << argv0 << " --features <problem> [dimension] [n_samples] [output_file]\n"
+              << "             [--seed N] [--init lhs|uniform|halton] [--shift-fraction d --shift-run r]\n"
               << "  " << argv0 << " --rank <batch_master.csv> [output_prefix] [metric_column]\n"
               << "  " << argv0 << " --nnlandscape --dataset <path.train> --out-prefix <prefix> --out-summary <summary.csv> [options]\n"
               << "                 (train a neural network as a Problem and sample the loss landscape locally around\n"
@@ -914,9 +915,44 @@ static int runMultiObjectiveCli(int argc, char** argv) {
 // It does not touch any method/optimizer code at all -- Problem and
 // Initializer are used exactly as they already exist.
 // ---------------------------------------------------------------------
-static int runFeaturesCli(int argc, char** argv){
+static int runFeaturesCli(int argc_in, char** argv_in){
     // argv[0]=exe, argv[1]="--features", argv[2]=problem,
     // [argv[3]=dimension], [argv[4]=n_samples], [argv[5]=output_file]
+    //
+    // Optional named options (anywhere after the problem; they are removed
+    // before the positional arguments above are read):
+    //   --seed N            seed of the sample (default: seed_base of [global])
+    //   --init TYPE         sampling design (default: type of [init]), e.g. lhs
+    //   --shift-fraction d  evaluate f(x - s) instead of f(x), where s is the
+    //   --shift-run r       shift that run r of the audit's centre-bias test
+    //                       uses in its "shifted" arm (same generator, same
+    //                       seed_base, same delta): s_j ~ U(-d h_j, d h_j),
+    //                       h_j = half-range of coordinate j. Together they
+    //                       give the landscape samples of the shifted
+    //                       functions of the audit, run by run.
+    long long optSeed = -1;
+    std::string optInit;
+    double optShiftFraction = 0.0;
+    int optShiftRun = -1;
+    std::vector<char*> pos;
+    for (int i = 0; i < argc_in; ++i) {
+        const std::string a = argv_in[i];
+        auto needValue = [&](const char* name) -> const char* {
+            if (i + 1 >= argc_in) { std::fprintf(stderr, "[features] %s needs a value\n", name); std::exit(1); }
+            return argv_in[++i];
+        };
+        if (i >= 2 && a == "--seed")                { optSeed = std::atoll(needValue("--seed")); }
+        else if (i >= 2 && a == "--init")           { optInit = toLower(needValue("--init")); }
+        else if (i >= 2 && a == "--shift-fraction") { optShiftFraction = std::atof(needValue("--shift-fraction")); }
+        else if (i >= 2 && a == "--shift-run")      { optShiftRun = std::atoi(needValue("--shift-run")); }
+        else pos.push_back(argv_in[i]);
+    }
+    if ((optShiftFraction > 0.0) != (optShiftRun >= 0)) {
+        std::fprintf(stderr, "[features] --shift-fraction and --shift-run must be given together\n");
+        return 1;
+    }
+    const int argc = (int)pos.size();
+    char** argv = pos.data();
     if (argc < 3) {
         std::fprintf(stderr,
             "Usage:\n  %s --features <problem> [dimension] [n_samples] [output_file]\n",
@@ -995,6 +1031,24 @@ static int runFeaturesCli(int argc, char** argv){
     if (n_samples < 50) n_samples = 50;
 
     auto cfg = optimsolution::Config::load(cfg_file, "features");
+    if (!optInit.empty()) cfg.init.type = optInit;
+    const unsigned long long sampleSeed = (optSeed >= 0) ? (unsigned long long)optSeed
+                                                         : (unsigned long long)cfg.g.seed_base;
+
+    // -------- Optional shift, identical to the "shifted" arm of the audit's
+    // centre-bias test (mode_audit.cpp): run r draws its offsets from
+    // mt19937_64(seed_base * 1000003 + 7919 * r + 17) with U(-1, 1), and
+    // s_j = U * delta * (ub_j - lb_j) / 2. The function is evaluated at x - s,
+    // so its optimum moves by +s while the box stays where it is.
+    Vec shift;
+    if (optShiftRun >= 0) {
+        std::mt19937_64 srng((unsigned long long)cfg.g.seed_base * 1000003ULL
+                             + 7919ULL * (unsigned long long)optShiftRun + 17ULL);
+        std::uniform_real_distribution<double> U(-1.0, 1.0);
+        shift.resize((size_t)effDim);
+        for (int j = 0; j < effDim; ++j)
+            shift[j] = U(srng) * optShiftFraction * 0.5 * (prob->ub()[j] - prob->lb()[j]);
+    }
 
     // -------- Output path precedence: explicit CLI arg > OPTIMSOLUTION_BATCH_PREFIX
     // (so a future batch driver can route --features output into the same
@@ -1020,7 +1074,7 @@ static int runFeaturesCli(int argc, char** argv){
                          "ELA features are normally computed on uniform or LHS samples.\n", ty.c_str());
     }
 
-    std::mt19937_64 rng(cfg.g.seed_base);
+    std::mt19937_64 rng(sampleSeed);
     std::vector<Vec> X = initializer.samplePopulation(*prob, rng, (int)n_samples);
     if (!X.empty() && (int)X.front().size() != effDim) {
         std::fprintf(stderr,
@@ -1036,7 +1090,7 @@ static int runFeaturesCli(int argc, char** argv){
     }
 
     out << "problem,dim,n_samples,init_type,modality,separability,"
-           "has_known_global_optimum,known_global_optimum,eff_dim,";
+           "has_known_global_optimum,known_global_optimum,eff_dim,seed,shift_fraction,shift_run,";
     for (int i = 0; i < effDim; ++i) out << "x" << (i + 1) << ",";
     out << "f\n";
 
@@ -1047,11 +1101,18 @@ static int runFeaturesCli(int argc, char** argv){
 
     long long evaluated = 0;
     for (const auto& x : X) {
-        double f = prob->evaluate(x);
+        double f;
+        if (shift.empty()) {
+            f = prob->evaluate(x);
+        } else {
+            Vec xs(x);
+            for (int j = 0; j < effDim; ++j) xs[j] -= shift[j];
+            f = prob->evaluate(xs);
+        }
         out << problem << "," << dim << "," << n_samples << "," << cfg.init.type << ","
             << modality << "," << separability << ","
             << (hasOpt ? 1 : 0) << "," << std::setprecision(15) << fopt << ","
-            << effDim << ",";
+            << effDim << "," << sampleSeed << "," << optShiftFraction << "," << optShiftRun << ",";
         for (int i = 0; i < effDim; ++i) out << std::setprecision(15) << x[i] << ",";
         out << std::setprecision(15) << f << "\n";
         ++evaluated;
@@ -1059,8 +1120,9 @@ static int runFeaturesCli(int argc, char** argv){
     out.close();
 
     std::fprintf(stdout,
-        "[features] problem=%s dim=%d eff_dim=%d init=%s samples=%lld -> %s (evals used: %lld)\n",
-        problem.c_str(), dim, effDim, cfg.init.type.c_str(), evaluated, outPath.c_str(), prob->calls());
+        "[features] problem=%s dim=%d eff_dim=%d init=%s seed=%llu shift_fraction=%g shift_run=%d samples=%lld -> %s (evals used: %lld)\n",
+        problem.c_str(), dim, effDim, cfg.init.type.c_str(), sampleSeed, optShiftFraction, optShiftRun,
+        evaluated, outPath.c_str(), prob->calls());
     return 0;
 }
 
@@ -1606,7 +1668,7 @@ int main(int argc, char** argv){
 
         // Every method, the local methods gd/lbfgs/bfgs/nm/cg/ncg/adam included,
         // runs through the same makeMethod()+run() path (see
-        // src/methods/local_methods.h).
+        // include/local_methods.h).
         {
             auto opt = makeMethod(method);
             if (!opt) return 3;
